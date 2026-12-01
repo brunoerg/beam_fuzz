@@ -176,7 +176,12 @@ defmodule BeamFuzz.Engine do
       last_sync_ms: now
     }
 
-    # Reset coverage AFTER generating seeds so seed construction does not pollute counters.
+    # Warm up built-in seeds with atom checks disabled so any lazy BEAM module
+    # loading across transitive dependencies finishes before strict `:no_atom_leak`
+    # enforcement and before resetting coverage counters.
+    Enum.each(seeds, fn s -> _ = Oracle.check(target, s, check_atoms: false) end)
+
+    # Reset coverage AFTER seed generation & warmup so they do not pollute counters.
     Coverage.reset(mods)
 
     state =
