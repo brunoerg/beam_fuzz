@@ -28,7 +28,7 @@ Add `beam_fuzz` to your `mix.exs` dependencies for `:dev` and `:test`:
 ```elixir
 def deps do
   [
-    {:beam_fuzz, "~> 0.1", only: [:dev, :test]}
+    {:beam_fuzz, github: "brunoerg/beam_fuzz", only: [:dev, :test]}
   ]
 end
 ```
