@@ -10,6 +10,8 @@ defmodule BeamFuzz.Engine do
       round-robin time slicing when multiple targets are selected.
     * Immediate on-disk corpus persistence (`save_corpus: true`) so `Ctrl+C`
       never loses discovered coverage-increasing inputs.
+    * Periodic shared-corpus sync (`sync_corpus: true`) so multi-core OS
+      worker processes share newly discovered coverage-increasing inputs.
   """
 
   alias BeamFuzz.{Corpus, Coverage, Minimizer, Mutator, Oracle, Target}
@@ -19,6 +21,7 @@ defmodule BeamFuzz.Engine do
   @default_max_saved_bytes 16_384
   @default_status_interval_ms 5_000
   @default_slice_ms 5_000
+  @default_sync_interval_ms 2_000
 
   @doc """
   Runs a fuzzing campaign across `targets` (a list of `BeamFuzz.Target` modules).
@@ -32,12 +35,15 @@ defmodule BeamFuzz.Engine do
     * `:corpus_dir` — directory for loading/saving corpus files (default `BeamFuzz.Corpus.default_dir/0`).
     * `:crashes_dir` — directory for minimized crash reproducers (default `BeamFuzz.Corpus.default_crashes_dir/0`).
     * `:save_corpus` — immediately persist coverage-increasing inputs to disk (default `false`).
+    * `:sync_corpus` — periodically import unseen `.bin` files from `:corpus_dir` (default `false`).
+    * `:sync_interval_ms` — disk corpus sync interval in ms (default `2_000`).
     * `:max_corpus` — max in-memory corpus entries per target (default `512`).
     * `:max_saved_bytes` — max byte size of persisted corpus entries (default `16_384`).
     * `:status_interval_ms` — periodic progress log interval in ms (`0` = silent; default `5_000`).
     * `:slice_ms` — round-robin slice duration in continuous multi-target mode (default `5_000`).
     * `:keep_going` — continue fuzzing after finding a crash, deduplicating by signature (default `false`).
     * `:check_atoms` — enforce `:no_atom_leak` invariant (default `true`).
+    * `:worker_id` — optional worker identifier (used by `BeamFuzz.Pool` to prefix logs).
     * `:io` — print banner, status lines, and summary (default `true`).
 
   Returns `{:ok, results}` when 0 crashes are found, or `{:crashes, results}` when
@@ -57,12 +63,15 @@ defmodule BeamFuzz.Engine do
       corpus_dir: Keyword.get_lazy(opts, :corpus_dir, &Corpus.default_dir/0),
       crashes_dir: Keyword.get_lazy(opts, :crashes_dir, &Corpus.default_crashes_dir/0),
       save_corpus?: Keyword.get(opts, :save_corpus, false),
+      sync_corpus?: Keyword.get(opts, :sync_corpus, false),
+      sync_interval_ms: Keyword.get(opts, :sync_interval_ms, @default_sync_interval_ms),
       max_corpus: Keyword.get(opts, :max_corpus, @default_max_corpus),
       max_saved_bytes: Keyword.get(opts, :max_saved_bytes, @default_max_saved_bytes),
       status_interval_ms: Keyword.get(opts, :status_interval_ms, @default_status_interval_ms),
       slice_ms: Keyword.get(opts, :slice_ms, @default_slice_ms),
       keep_going?: Keyword.get(opts, :keep_going, false),
       check_atoms?: Keyword.get(opts, :check_atoms, true),
+      worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
 
@@ -72,13 +81,20 @@ defmodule BeamFuzz.Engine do
 
     continuous? = cfg.time_ms == 0 and cfg.max_runs == 0
 
-    if cfg.io? do
+    if cfg.io? and cfg.worker_id == nil do
       mode_str =
         cond do
-          continuous? -> "continuous (Ctrl+C to stop)"
-          cfg.max_runs > 0 and cfg.time_ms == 0 -> "max_runs=#{cfg.max_runs}/target"
-          cfg.max_runs > 0 -> "time=#{div(cfg.time_ms, 1000)}s, max_runs=#{cfg.max_runs}/target"
-          true -> "time=#{format_duration(cfg.time_ms)}/target"
+          continuous? ->
+            "continuous (Ctrl+C to stop)"
+
+          cfg.max_runs > 0 and cfg.time_ms == 0 ->
+            "max_runs=#{cfg.max_runs}/target"
+
+          cfg.max_runs > 0 ->
+            "time=#{format_duration(cfg.time_ms)}, max_runs=#{cfg.max_runs}/target"
+
+          true ->
+            "time=#{format_duration(cfg.time_ms)}/target"
         end
 
       target_names = Enum.map_join(targets, ",", &Target.name/1)
@@ -105,7 +121,7 @@ defmodule BeamFuzz.Engine do
     summaries = Enum.map(final_states, &summarize/1)
     total_crashes = Enum.sum(Enum.map(summaries, &length(&1.crashes)))
 
-    if cfg.io? do
+    if cfg.io? and cfg.worker_id == nil do
       total_execs = Enum.sum(Enum.map(summaries, & &1.execs))
 
       if total_crashes == 0 do
@@ -127,7 +143,9 @@ defmodule BeamFuzz.Engine do
     mods = Target.modules(target)
     target_name = Target.name(target)
     seeds = Target.seeds(target)
-    disk_corpus = Corpus.load(cfg.corpus_dir, target_name)
+    disk_entries = Corpus.load_with_paths(cfg.corpus_dir, target_name)
+    disk_corpus = Enum.map(disk_entries, &elem(&1, 1))
+    synced_files = MapSet.new(disk_entries, fn {path, _} -> Path.basename(path) end)
     initial_inputs = if seeds == [] and disk_corpus == [], do: [<<>>], else: seeds ++ disk_corpus
     total_lines = Coverage.total_lines(mods)
     now = System.monotonic_time(:millisecond)
@@ -143,15 +161,19 @@ defmodule BeamFuzz.Engine do
       corpus: [],
       corpus_tuple: {},
       corpus_hashes: MapSet.new(),
+      synced_files: synced_files,
       lines_hit: MapSet.new(),
       cov_buckets: %{},
       total_lines: total_lines,
       execs: 0,
       saved_count: 0,
+      synced_count: 0,
       crashes: [],
       crash_sigs: MapSet.new(),
-      started_at_ms: now,
-      last_status_ms: now
+      active_ms: 0,
+      slice_started_ms: nil,
+      last_status_ms: now,
+      last_sync_ms: now
     }
 
     # Reset coverage AFTER generating seeds so seed construction does not pollute counters.
@@ -175,17 +197,21 @@ defmodule BeamFuzz.Engine do
   end
 
   defp run_target_budget(state, rng, cfg) do
+    now = System.monotonic_time(:millisecond)
+
     deadline =
       if cfg.time_ms > 0 do
-        System.monotonic_time(:millisecond) + cfg.time_ms
+        now + cfg.time_ms
       else
         :infinity
       end
 
+    state = %{state | slice_started_ms: now, last_status_ms: now, last_sync_ms: now}
     {state2, rng2} = fuzz_loop(state, rng, deadline, cfg)
+    state2 = finish_slice(state2)
 
     if cfg.io? do
-      print_status(state2, true)
+      print_status(state2, true, cfg)
     end
 
     {state2, rng2}
@@ -200,9 +226,12 @@ defmodule BeamFuzz.Engine do
           if stop_for_crash?(st, cfg) do
             {st, r}
           else
-            slice_deadline = System.monotonic_time(:millisecond) + cfg.slice_ms
+            now = System.monotonic_time(:millisecond)
+            slice_deadline = now + cfg.slice_ms
+            st = %{st | slice_started_ms: now, last_status_ms: now, last_sync_ms: now}
             {st2, r2} = fuzz_loop(st, r, slice_deadline, cfg)
-            if cfg.io?, do: print_status(st2, false)
+            st2 = finish_slice(st2)
+            if cfg.io?, do: print_status(st2, false, cfg)
             {st2, r2}
           end
         end)
@@ -213,6 +242,20 @@ defmodule BeamFuzz.Engine do
         run_round_robin(next_states, rng2, cfg)
       end
     end
+  end
+
+  defp finish_slice(%{slice_started_ms: nil} = state), do: state
+
+  defp finish_slice(%{slice_started_ms: started} = state) do
+    now = System.monotonic_time(:millisecond)
+    %{state | active_ms: state.active_ms + max(now - started, 0), slice_started_ms: nil}
+  end
+
+  defp elapsed_ms(%{slice_started_ms: nil, active_ms: active_ms}), do: max(active_ms, 1)
+
+  defp elapsed_ms(%{slice_started_ms: started, active_ms: active_ms}) do
+    now = System.monotonic_time(:millisecond)
+    max(active_ms + max(now - started, 0), 1)
   end
 
   defp fuzz_loop(state, rng, deadline, cfg) do
@@ -240,7 +283,7 @@ defmodule BeamFuzz.Engine do
           )
 
         state = eval_input(state, cand, false, cfg)
-        state = maybe_print_status(state, cfg)
+        state = maybe_periodic_tasks(state, cfg)
         fuzz_loop(state, rng, deadline, cfg)
     end
   end
@@ -284,10 +327,11 @@ defmodule BeamFuzz.Engine do
 
           if cfg.io? do
             preview = binary_part(minimized, 0, min(byte_size(minimized), 128))
+            w_prefix = worker_prefix(cfg)
 
             IO.puts(
               :stderr,
-              "\n[CRASH] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
+              "\n#{w_prefix}[CRASH] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
                 "        input=#{byte_size(input)}B -> minimized=#{byte_size(minimized)}B\n" <>
                 "        saved=#{path}\n" <>
                 "        hex=#{Base.encode16(preview, case: :lower)}"
@@ -327,13 +371,13 @@ defmodule BeamFuzz.Engine do
           [input | state.corpus]
         end
 
-      saved_count =
+      {saved_count, synced_files} =
         if cfg.save_corpus? and new_line? and not seed? and
              byte_size(input) <= cfg.max_saved_bytes do
-          {:ok, _path} = Corpus.save_one(cfg.corpus_dir, state.target_name, input)
-          state.saved_count + 1
+          {:ok, path} = Corpus.save_one(cfg.corpus_dir, state.target_name, input)
+          {state.saved_count + 1, MapSet.put(state.synced_files, Path.basename(path))}
         else
-          state.saved_count
+          {state.saved_count, state.synced_files}
         end
 
       %{
@@ -341,8 +385,81 @@ defmodule BeamFuzz.Engine do
         | corpus: corpus,
           corpus_tuple: List.to_tuple(corpus),
           corpus_hashes: MapSet.put(state.corpus_hashes, h),
+          synced_files: synced_files,
           saved_count: saved_count
       }
+    end
+  end
+
+  defp maybe_periodic_tasks(state, cfg) do
+    if rem(state.execs, 256) == 0 do
+      now = System.monotonic_time(:millisecond)
+      state = maybe_sync_disk_corpus(state, now, cfg)
+      maybe_print_status(state, now, cfg)
+    else
+      state
+    end
+  end
+
+  defp maybe_sync_disk_corpus(state, now, cfg) do
+    if cfg.sync_corpus? and cfg.sync_interval_ms > 0 and
+         now - state.last_sync_ms >= cfg.sync_interval_ms do
+      dir = Corpus.target_dir(cfg.corpus_dir, state.target_name)
+
+      state =
+        if File.dir?(dir) do
+          case File.ls(dir) do
+            {:ok, files} ->
+              unseen =
+                files
+                |> Enum.filter(
+                  &(String.ends_with?(&1, ".bin") and not MapSet.member?(state.synced_files, &1))
+                )
+                |> Enum.sort()
+
+              Enum.reduce(unseen, state, fn file, acc ->
+                acc = %{acc | synced_files: MapSet.put(acc.synced_files, file)}
+
+                if stop_for_crash?(acc, cfg) do
+                  acc
+                else
+                  case File.read(Path.join(dir, file)) do
+                    {:ok, bin} ->
+                      h = :crypto.hash(:sha256, bin)
+
+                      if MapSet.member?(acc.corpus_hashes, h) do
+                        acc
+                      else
+                        acc = eval_input(acc, bin, true, cfg)
+                        %{acc | synced_count: acc.synced_count + 1}
+                      end
+
+                    {:error, _} ->
+                      acc
+                  end
+                end
+              end)
+
+            {:error, _} ->
+              state
+          end
+        else
+          state
+        end
+
+      %{state | last_sync_ms: now}
+    else
+      state
+    end
+  end
+
+  defp maybe_print_status(state, now, cfg) do
+    if cfg.io? and cfg.status_interval_ms > 0 and
+         now - state.last_status_ms >= cfg.status_interval_ms do
+      print_status(state, false, cfg)
+      %{state | last_status_ms: now}
+    else
+      state
     end
   end
 
@@ -362,30 +479,16 @@ defmodule BeamFuzz.Engine do
   defp crash_reason_key(%{__struct__: struct}), do: struct
   defp crash_reason_key(other), do: other
 
-  defp maybe_print_status(state, cfg) do
-    if cfg.io? and cfg.status_interval_ms > 0 and rem(state.execs, 256) == 0 do
-      now = System.monotonic_time(:millisecond)
-
-      if now - state.last_status_ms >= cfg.status_interval_ms do
-        print_status(state, false)
-        %{state | last_status_ms: now}
-      else
-        state
-      end
-    else
-      state
-    end
-  end
-
-  defp print_status(state, final?) do
-    elapsed_ms = max(System.monotonic_time(:millisecond) - state.started_at_ms, 1)
-    rate = round(state.execs * 1_000 / elapsed_ms)
+  defp print_status(state, final?, cfg) do
+    ms = elapsed_ms(state)
+    rate = round(state.execs * 1_000 / ms)
     hit = MapSet.size(state.lines_hit)
     pct = if state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0
     tag = if final?, do: "", else: " [live]"
+    w_prefix = worker_prefix(cfg)
 
     IO.puts(
-      "  [#{state.target_name}]#{tag} " <>
+      "  #{w_prefix}[#{state.target_name}]#{tag} " <>
         "execs=#{state.execs} (#{rate}/s)  " <>
         "lines=#{hit}/#{state.total_lines} (#{pct}%)  " <>
         "corpus=#{length(state.corpus)}  " <>
@@ -394,22 +497,26 @@ defmodule BeamFuzz.Engine do
     )
   end
 
+  defp worker_prefix(%{worker_id: nil}), do: ""
+  defp worker_prefix(%{worker_id: id}), do: "[w#{id}] "
+
   defp summarize(state) do
-    elapsed_ms = max(System.monotonic_time(:millisecond) - state.started_at_ms, 1)
+    ms = elapsed_ms(state)
     hit = MapSet.size(state.lines_hit)
 
     %{
       target: state.target,
       target_name: state.target_name,
       execs: state.execs,
-      elapsed_ms: elapsed_ms,
-      execs_per_sec: round(state.execs * 1_000 / elapsed_ms),
+      elapsed_ms: ms,
+      execs_per_sec: round(state.execs * 1_000 / ms),
       lines_hit: hit,
       total_lines: state.total_lines,
       coverage_pct:
         if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),
       corpus_size: length(state.corpus),
       saved_count: state.saved_count,
+      synced_count: state.synced_count,
       crashes: Enum.reverse(state.crashes)
     }
   end

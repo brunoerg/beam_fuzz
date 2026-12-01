@@ -37,16 +37,32 @@ defmodule BeamFuzz do
   `BeamFuzz.coverage_report/2`, and `BeamFuzz.minimize_corpus/3`.
   """
 
-  alias BeamFuzz.{Corpus, Engine, Minimizer, Oracle, Report}
+  alias BeamFuzz.{Corpus, Engine, Minimizer, Oracle, Pool, Report, Repro}
 
   @doc """
   Runs a coverage-guided fuzzing campaign across one or more target modules.
 
-  See `BeamFuzz.Engine.run/2` for all supported options.
+  When `jobs: n` (`n > 1`) is passed, delegates to `BeamFuzz.Pool.run/2` to
+  spawn `n` separate OS BEAM worker processes sharing a corpus directory.
+  Otherwise runs in-process via `BeamFuzz.Engine.run/2`.
   """
-  @spec run(module() | [module()], keyword()) :: {:ok, [map()]} | {:crashes, [map()]}
+  @spec run(module() | [module()], keyword()) :: {:ok, any()} | {:crashes, any()}
   def run(targets, opts \\ []) do
-    Engine.run(List.wrap(targets), opts)
+    list = List.wrap(targets)
+
+    if Keyword.get(opts, :jobs, 1) > 1 do
+      Pool.run(list, opts)
+    else
+      Engine.run(list, opts)
+    end
+  end
+
+  @doc """
+  Replays saved crash reproducer file(s) or directories against `target`.
+  """
+  @spec replay(module(), [Path.t()], keyword()) :: map()
+  def replay(target, paths \\ [], opts \\ []) do
+    Repro.replay(target, paths, opts)
   end
 
   @doc """

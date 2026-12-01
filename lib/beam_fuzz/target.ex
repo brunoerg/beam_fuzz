@@ -277,7 +277,8 @@ defmodule BeamFuzz.Target do
   end
 
   defp discover_compiled_targets do
-    if Code.ensure_loaded?(Mix.Project) and Mix.Project.get() != nil do
+    if Code.ensure_loaded?(Mix.Project) and Process.whereis(Mix.ProjectStack) != nil and
+         Mix.Project.get() != nil do
       ebin = Mix.Project.compile_path()
 
       if File.dir?(ebin) do

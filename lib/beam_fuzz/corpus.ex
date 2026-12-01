@@ -69,14 +69,30 @@ defmodule BeamFuzz.Corpus do
 
   @doc """
   Persists a single corpus binary under `<base_dir>/<target>/<sha256_16>.bin`.
-  Idempotent: does not overwrite if the file already exists.
+  Uses an atomic temp-file + rename so concurrent OS worker processes never
+  observe a partially written file. Idempotent if the file already exists.
   """
   @spec save_one(Path.t(), module() | String.t(), binary()) :: {:ok, Path.t()}
   def save_one(base_dir, target, bin) when is_binary(bin) do
     dir = target_dir(base_dir, target)
     File.mkdir_p!(dir)
     path = Path.join(dir, hash_hex(bin) <> ".bin")
-    unless File.exists?(path), do: File.write!(path, bin)
+
+    unless File.exists?(path) do
+      tmp = "#{path}.tmp.#{System.pid()}.#{System.unique_integer([:positive])}"
+
+      case File.write(tmp, bin) do
+        :ok ->
+          case File.rename(tmp, path) do
+            :ok -> :ok
+            {:error, _} -> File.rm(tmp)
+          end
+
+        {:error, _} ->
+          File.rm(tmp)
+      end
+    end
+
     {:ok, path}
   end
 

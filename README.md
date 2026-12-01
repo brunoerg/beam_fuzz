@@ -78,6 +78,13 @@ mix fuzz MyApp.Fuzz.Parser --time 60 --save-corpus
 # Continuous fuzzing until crash or Ctrl+C (persists new inputs immediately)
 mix fuzz parser --time 0 --save-corpus --corpus ../my-corpus
 
+# Multi-core fuzzing across 4 OS BEAM workers sharing a synced corpus
+mix fuzz parser --jobs 4 --time 60 --save-corpus --corpus ../my-corpus
+
+# Replay saved crash reproducers with full stacktraces (optionally re-minimizing)
+mix fuzz.repro parser
+mix fuzz.repro parser tmp/fuzz_crashes/parser/crash-abc123.bin --minimize
+
 # Generate a per-module line coverage report (with exact uncovered source lines)
 mix fuzz.cov parser --corpus ../my-corpus --uncovered
 

@@ -75,7 +75,7 @@ defmodule BeamFuzz.Oracle do
           normalize_result(fun.(input))
         catch
           kind, reason ->
-            {:fail, {:crash, kind, reason, Enum.take(__STACKTRACE__, 5)}}
+            {:fail, {:crash, kind, reason, Enum.take(__STACKTRACE__, 15)}}
         end
       else
         normalize_result(fun.(input))

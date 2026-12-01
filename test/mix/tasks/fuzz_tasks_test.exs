@@ -57,11 +57,74 @@ defmodule Mix.Tasks.FuzzTasksTest do
 
     assert cmin_out =~ "[demo_clean] [dry-run]"
     assert cmin_out =~ "files="
+
+    # Replay a passing file and a failing crash file via mix fuzz.repro
+    repro_pass = Path.join(tmp_dir, "ok.bin")
+    File.write!(repro_pass, <<4, 1, 2, 3>>)
+
+    repro_out =
+      capture_io(fn ->
+        Mix.Tasks.Fuzz.Repro.run(["demo_clean", repro_pass])
+      end)
+
+    assert repro_out =~ "[PASS]"
+    assert repro_out =~ "OK: 1/1 input(s) passed"
+
+    repro_fail = Path.join(tmp_dir, "boom.bin")
+    File.write!(repro_fail, "FUZZ123456")
+
+    assert_raise Mix.Error, ~r/BeamFuzz repro failed/, fn ->
+      capture_io(fn ->
+        Mix.Tasks.Fuzz.Repro.run([
+          "demo_magic_crash",
+          repro_fail,
+          "--minimize",
+          "--no-atom-check"
+        ])
+      end)
+    end
+
+    assert File.read!(repro_fail) == "FUZZ"
   end
 
-  test "mix fuzz raises Mix.Error on unknown target or invalid option" do
+  @tag :tmp_dir
+  test "mix fuzz --jobs 2 runs multi-core worker pool end-to-end", %{tmp_dir: tmp_dir} do
+    corpus_dir = Path.join(tmp_dir, "corpus")
+    crashes_dir = Path.join(tmp_dir, "crashes")
+
+    pool_out =
+      capture_io(fn ->
+        Mix.Tasks.Fuzz.run([
+          "demo_clean",
+          "--jobs",
+          "2",
+          "--time",
+          "0",
+          "--max-runs",
+          "800",
+          "--seed",
+          "19",
+          "--corpus",
+          corpus_dir,
+          "--crashes",
+          crashes_dir,
+          "--status-interval",
+          "0"
+        ])
+      end)
+
+    assert pool_out =~ "BeamFuzz Pool"
+    assert pool_out =~ "OK (2 workers):"
+    assert pool_out =~ "0 failures"
+  end
+
+  test "mix fuzz raises Mix.Error on unknown target, bad --jobs, or invalid option" do
     assert_raise Mix.Error, ~r/Invalid options/, fn ->
       Mix.Tasks.Fuzz.run(["--not-a-real-flag"])
+    end
+
+    assert_raise Mix.Error, ~r/Invalid --jobs/, fn ->
+      Mix.Tasks.Fuzz.run(["--jobs", "0"])
     end
 
     assert_raise Mix.Error, ~r/Unknown fuzz target/, fn ->
