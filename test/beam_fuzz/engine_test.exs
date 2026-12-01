@@ -1,0 +1,60 @@
+defmodule BeamFuzz.EngineTest do
+  use ExUnit.Case, async: false
+
+  alias BeamFuzz.{Corpus, Engine}
+  alias BeamFuzz.Test.{CleanTarget, MagicCrashTarget}
+
+  @tag :tmp_dir
+  test "fuzzes clean target, discovers new coverage, and persists corpus immediately", %{
+    tmp_dir: tmp_dir
+  } do
+    corpus_dir = Path.join(tmp_dir, "corpus")
+    crashes_dir = Path.join(tmp_dir, "crashes")
+
+    assert {:ok, [summary]} =
+             Engine.run([CleanTarget],
+               max_runs: 1_500,
+               time_ms: 0,
+               seed: 42,
+               corpus_dir: corpus_dir,
+               crashes_dir: crashes_dir,
+               save_corpus: true,
+               status_interval_ms: 0,
+               io: false
+             )
+
+    assert summary.target == CleanTarget
+    assert summary.execs >= 1_500
+    assert summary.crashes == []
+    assert summary.lines_hit > 0
+    assert summary.saved_count > 0
+    assert length(Corpus.load(corpus_dir, CleanTarget)) == summary.saved_count
+  end
+
+  @tag :tmp_dir
+  test "coverage-guided loop discovers 4-byte magic FUZZ crash and minimizes it to FUZZ", %{
+    tmp_dir: tmp_dir
+  } do
+    corpus_dir = Path.join(tmp_dir, "corpus")
+    crashes_dir = Path.join(tmp_dir, "crashes")
+
+    # A blind random fuzzer has a 1 / 2^32 chance per run; OTP 28 :line_counters
+    # coverage guidance climbs F -> FU -> FUZ -> FUZZ in a few thousand runs.
+    assert {:crashes, [summary]} =
+             Engine.run([MagicCrashTarget],
+               max_runs: 100_000,
+               time_ms: 10_000,
+               seed: 2026,
+               corpus_dir: corpus_dir,
+               crashes_dir: crashes_dir,
+               status_interval_ms: 0,
+               check_atoms: false,
+               io: false
+             )
+
+    assert [crash] = summary.crashes
+    assert crash.input == "FUZZ"
+    assert crash.minimized_size == 4
+    assert File.read!(crash.path) == "FUZZ"
+  end
+end

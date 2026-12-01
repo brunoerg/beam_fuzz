@@ -1,0 +1,52 @@
+defmodule BeamFuzz.CoverageTest do
+  use ExUnit.Case, async: false
+
+  alias BeamFuzz.Coverage
+  alias BeamFuzz.Test.DemoParser
+
+  test "OTP native coverage is supported and instruments modules in memory" do
+    assert Coverage.supported?()
+    assert :ok == Coverage.instrument!([DemoParser])
+    assert Coverage.instrumented?(DemoParser)
+    assert Coverage.total_lines([DemoParser]) > 0
+  end
+
+  test "reset and update track newly discovered lines and log2 hit buckets" do
+    Coverage.instrument!([DemoParser])
+
+    Coverage.reset([DemoParser])
+    assert MapSet.size(Coverage.hit_set([DemoParser])) == 0
+
+    _ = DemoParser.decode(<<>>)
+    {new_line1?, new_bucket1?, hit1, buckets1} = Coverage.update([DemoParser], MapSet.new(), %{})
+    assert new_line1?
+    assert new_bucket1?
+    assert MapSet.size(hit1) > 0
+
+    # Re-running the same input discovers no new lines or buckets
+    Coverage.reset([DemoParser])
+    _ = DemoParser.decode(<<>>)
+    {new_line2?, new_bucket2?, hit2, buckets2} = Coverage.update([DemoParser], hit1, buckets1)
+    refute new_line2?
+    refute new_bucket2?
+    assert hit2 == hit1
+
+    # Exercising a new branch discovers new lines
+    Coverage.reset([DemoParser])
+    _ = DemoParser.decode(<<2, 0xAA, 0x55, 1, 2, 3>>)
+    {new_line3?, new_bucket3?, hit3, _buckets3} = Coverage.update([DemoParser], hit2, buckets2)
+    assert new_line3?
+    assert new_bucket3?
+    assert MapSet.size(hit3) > MapSet.size(hit2)
+  end
+
+  test "hit_bucket maps counts to AFL-style log2 buckets" do
+    assert Coverage.hit_bucket(1) == 1
+    assert Coverage.hit_bucket(2) == 2
+    assert Coverage.hit_bucket(4) == 3
+    assert Coverage.hit_bucket(8) == 4
+    assert Coverage.hit_bucket(16) == 5
+    assert Coverage.hit_bucket(64) == 6
+    assert Coverage.hit_bucket(65) == 7
+  end
+end

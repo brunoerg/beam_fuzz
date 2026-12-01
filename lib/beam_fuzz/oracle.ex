@@ -1,0 +1,258 @@
+defmodule BeamFuzz.Oracle do
+  @moduledoc """
+  Composable BEAM security invariants and binary-hygiene helpers.
+
+  ## Built-in invariants
+
+    * `:no_crash` — the target must not raise an exception, throw, or exit.
+    * `:no_atom_leak` — `:erlang.system_info(:atom_count)` must remain unchanged
+      across execution (prevents untrusted-input atom-table exhaustion). Can be
+      toggled off per call with `check_atoms: false` (e.g. inside `async: true`
+      ExUnit tests where concurrent tests may lazily load modules).
+    * `{:reductions, opts}` — enforces a linear reduction budget
+      `floor + byte_size(input) * per_byte` to catch algorithmic complexity / CPU
+      amplification DoS bugs. Defaults: `floor: 50_000, per_byte: 500`.
+    * `{:memory, opts}` — enforces a linear process-heap growth budget
+      `floor + byte_size(input) * per_byte` (in bytes) to catch memory
+      amplification bugs. Defaults: `floor: 1_048_576, per_byte: 1_024`.
+
+  ## Binary-retention and streaming helpers
+
+  Targets can call `pad_slice/2`, `check_detached/3`, `check_own_rest/3`, and
+  `deterministic_chunks/1` inside `run/1` to assert BEAM sub-binary detachment
+  and chunk-boundary-independent streaming parsers.
+  """
+
+  alias BeamFuzz.Target
+
+  @type invariant ::
+          :no_crash
+          | :no_atom_leak
+          | {:reductions, keyword()}
+          | {:memory, keyword()}
+
+  @default_invariants [
+    :no_crash,
+    :no_atom_leak,
+    {:reductions, floor: 50_000, per_byte: 500}
+  ]
+
+  @default_pad_bytes 65_536
+
+  @doc """
+  Runs `target` (a `BeamFuzz.Target` module or a 1-arity function) on `input`
+  and checks all configured invariants.
+
+  ## Options
+
+    * `:invariants` — overrides target invariants (required/defaulted when passing a function).
+    * `:check_atoms` — boolean (default `true`). Set `false` inside `async: true` tests.
+  """
+  @spec check(module() | (binary() -> any()), binary(), keyword()) :: :ok | {:fail, term()}
+  def check(target, input, opts \\ []) when is_binary(input) do
+    {fun, invariants} =
+      cond do
+        is_atom(target) ->
+          invs = Keyword.get_lazy(opts, :invariants, fn -> Target.invariants(target) end)
+          {&target.run/1, invs}
+
+        is_function(target, 1) ->
+          {target, Keyword.get(opts, :invariants, @default_invariants)}
+      end
+
+    check_atoms? = Keyword.get(opts, :check_atoms, true) and :no_atom_leak in invariants
+    no_crash? = :no_crash in invariants
+    red_opts = find_tuple_opt(invariants, :reductions)
+    mem_opts = find_tuple_opt(invariants, :memory)
+
+    atoms_before = if check_atoms?, do: :erlang.system_info(:atom_count), else: 0
+    reds_before = if red_opts != nil, do: elem(Process.info(self(), :reductions), 1), else: 0
+    mem_before = if mem_opts != nil, do: elem(Process.info(self(), :memory), 1), else: 0
+
+    result =
+      if no_crash? do
+        try do
+          normalize_result(fun.(input))
+        catch
+          kind, reason ->
+            {:fail, {:crash, kind, reason, Enum.take(__STACKTRACE__, 5)}}
+        end
+      else
+        normalize_result(fun.(input))
+      end
+
+    case result do
+      {:fail, _} = fail ->
+        fail
+
+      :ok ->
+        with :ok <- check_atoms(check_atoms?, atoms_before),
+             :ok <- check_reductions(red_opts, reds_before, byte_size(input)),
+             :ok <- check_memory(mem_opts, mem_before, byte_size(input)) do
+          :ok
+        end
+    end
+  end
+
+  @doc """
+  Slices `bin` out of the tail of a `pad_bytes`-byte padded parent binary
+  (default 64 KiB) without mutating `bin`'s bytes.
+
+  Any parser that returns a sub-binary slice of `bin` without copying it will
+  report `:binary.referenced_byte_size/1 >= pad_bytes + byte_size(bin)`, which
+  `check_detached/3` and `check_own_rest/3` immediately catch.
+  """
+  @spec pad_slice(binary(), pos_integer()) :: binary()
+  def pad_slice(bin, pad_bytes \\ @default_pad_bytes)
+      when is_binary(bin) and is_integer(pad_bytes) and pad_bytes > 0 do
+    big = <<0::size(pad_bytes * 8), bin::binary>>
+    binary_part(big, pad_bytes, byte_size(bin))
+  end
+
+  @doc """
+  Asserts that `bin` does not retain a much larger underlying reference-counted
+  parent binary.
+
+  ## Options
+
+    * `:min_size` — binaries at or below this byte size are skipped (default `64`,
+      because BEAM heap binaries `<= 64` bytes are never refc sub-binaries).
+    * `:max_slack` — maximum allowed `referenced_byte_size - byte_size` (default `4096`).
+  """
+  @spec check_detached(binary(), atom(), keyword()) :: :ok | {:fail, term()}
+  def check_detached(bin, label \\ :binary, opts \\ []) when is_binary(bin) do
+    min_size = Keyword.get(opts, :min_size, 64)
+    max_slack = Keyword.get(opts, :max_slack, 4_096)
+    size = byte_size(bin)
+
+    if size > min_size do
+      ref_size = :binary.referenced_byte_size(bin)
+
+      if ref_size - size >= max_slack do
+        {:fail, {:retention_leak, label, %{byte_size: size, referenced_byte_size: ref_size}}}
+      else
+        :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  @doc """
+  Asserts that a retained remainder buffer `bin` does not pin a large parent
+  binary, while tolerating BEAM's normal small growable-binary append slack.
+
+  ## Options
+
+    * `:min_size` — minimum byte size to check (default `64`).
+    * `:factor` — maximum multiplier over `byte_size(bin)` (default `4`).
+    * `:max_slack` — minimum absolute floor in bytes (default `4096`).
+  """
+  @spec check_own_rest(binary(), atom(), keyword()) :: :ok | {:fail, term()}
+  def check_own_rest(bin, label \\ :remainder, opts \\ []) when is_binary(bin) do
+    min_size = Keyword.get(opts, :min_size, 64)
+    factor = Keyword.get(opts, :factor, 4)
+    max_slack = Keyword.get(opts, :max_slack, 4_096)
+    size = byte_size(bin)
+
+    if size > min_size do
+      ref_size = :binary.referenced_byte_size(bin)
+
+      if ref_size > max(factor * size, max_slack) do
+        {:fail, {:retention_leak, label, %{byte_size: size, referenced_byte_size: ref_size}}}
+      else
+        :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  @doc """
+  Splits `bin` into deterministic pseudo-random chunk sizes driven by its own
+  content. Useful for asserting that a streaming decoder produces identical
+  events regardless of TCP/socket fragmentation.
+  """
+  @spec deterministic_chunks(binary()) :: [binary()]
+  def deterministic_chunks(<<>>), do: [<<>>]
+
+  def deterministic_chunks(bin) when is_binary(bin) do
+    seed = :erlang.phash2(bin)
+    rng = :rand.seed_s(:exsss, {seed, seed + 17, seed + 53})
+    split_chunks(bin, rng, [])
+  end
+
+  defp split_chunks(<<>>, _rng, acc), do: Enum.reverse(acc)
+
+  defp split_chunks(bin, rng, acc) do
+    len = byte_size(bin)
+    {n, rng} = :rand.uniform_s(min(len, 64), rng)
+    <<chunk::binary-size(^n), rest::binary>> = bin
+    split_chunks(rest, rng, [chunk | acc])
+  end
+
+  defp normalize_result({:fail, _} = fail), do: fail
+  defp normalize_result(_), do: :ok
+
+  defp find_tuple_opt(invariants, key) do
+    Enum.find_value(invariants, fn
+      {^key, opts} when is_list(opts) -> opts
+      ^key -> []
+      _ -> nil
+    end)
+  end
+
+  defp check_atoms(false, _before), do: :ok
+
+  defp check_atoms(true, atoms_before) do
+    atoms_after = :erlang.system_info(:atom_count)
+
+    if atoms_after > atoms_before do
+      {:fail, {:atom_leak, atoms_after - atoms_before}}
+    else
+      :ok
+    end
+  end
+
+  defp check_reductions(nil, _before, _size), do: :ok
+
+  defp check_reductions(opts, reds_before, input_size) do
+    floor = Keyword.get(opts, :floor, 50_000)
+    per_byte = Keyword.get(opts, :per_byte, 500)
+    reds_after = elem(Process.info(self(), :reductions), 1)
+    used = reds_after - reds_before
+    budget = floor + input_size * per_byte
+
+    if used > budget do
+      {:fail,
+       {:reduction_budget_exceeded, %{used: used, budget: budget, input_bytes: input_size}}}
+    else
+      :ok
+    end
+  end
+
+  defp check_memory(nil, _before, _size), do: :ok
+
+  defp check_memory(opts, mem_before, input_size) do
+    floor = Keyword.get(opts, :floor, 1_048_576)
+    per_byte = Keyword.get(opts, :per_byte, 1_024)
+    budget = floor + input_size * per_byte
+    mem_after = elem(Process.info(self(), :memory), 1)
+
+    if mem_after - mem_before > budget do
+      # Only force GC when raw heap growth exceeded budget to avoid slowing the hot loop.
+      :erlang.garbage_collect(self())
+      mem_after_gc = elem(Process.info(self(), :memory), 1)
+
+      if mem_after_gc - mem_before > budget do
+        {:fail,
+         {:memory_budget_exceeded,
+          %{delta_bytes: mem_after_gc - mem_before, budget: budget, input_bytes: input_size}}}
+      else
+        :ok
+      end
+    else
+      :ok
+    end
+  end
+end

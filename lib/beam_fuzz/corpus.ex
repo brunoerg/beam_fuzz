@@ -1,0 +1,181 @@
+defmodule BeamFuzz.Corpus do
+  @moduledoc """
+  Content-addressed disk corpus storage, crash persistence, and greedy
+  set-cover corpus minimization (`cmin`).
+
+  Corpus entries are stored as `<corpus_dir>/<target_name>/<sha256_16>.bin`.
+  Minimized crash reproducers are stored as
+  `<crashes_dir>/<target_name>/crash-<sha256_16>.bin`.
+  """
+
+  alias BeamFuzz.{Coverage, Oracle, Target}
+
+  @doc "Returns the default corpus directory (`$FUZZ_CORPUS_DIR` or `tmp/fuzz_corpus`)."
+  @spec default_dir() :: Path.t()
+  def default_dir do
+    System.get_env("FUZZ_CORPUS_DIR") || "tmp/fuzz_corpus"
+  end
+
+  @doc "Returns the default crashes directory (`$FUZZ_CRASHES_DIR` or `tmp/fuzz_crashes`)."
+  @spec default_crashes_dir() :: Path.t()
+  def default_crashes_dir do
+    System.get_env("FUZZ_CRASHES_DIR") || "tmp/fuzz_crashes"
+  end
+
+  @doc "Returns the per-target subdirectory inside `base_dir`."
+  @spec target_dir(Path.t(), module() | String.t()) :: Path.t()
+  def target_dir(base_dir, target) when is_atom(target) do
+    Path.join(base_dir, Target.name(target))
+  end
+
+  def target_dir(base_dir, name) when is_binary(name) do
+    Path.join(base_dir, name)
+  end
+
+  @doc "Returns the 16-character lowercase SHA-256 hex prefix for `bin`."
+  @spec hash_hex(binary()) :: String.t()
+  def hash_hex(bin) when is_binary(bin) do
+    :crypto.hash(:sha256, bin)
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, 16)
+  end
+
+  @doc "Loads all `*.bin` files for `target` from `base_dir` in deterministic order."
+  @spec load(Path.t(), module() | String.t()) :: [binary()]
+  def load(base_dir, target) do
+    base_dir
+    |> load_with_paths(target)
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  @doc "Loads all `*.bin` files for `target` from `base_dir` as `[{path, binary}]`."
+  @spec load_with_paths(Path.t(), module() | String.t()) :: [{Path.t(), binary()}]
+  def load_with_paths(base_dir, target) do
+    dir = target_dir(base_dir, target)
+
+    if File.dir?(dir) do
+      dir
+      |> File.ls!()
+      |> Enum.filter(&String.ends_with?(&1, ".bin"))
+      |> Enum.sort()
+      |> Enum.map(fn file ->
+        path = Path.join(dir, file)
+        {path, File.read!(path)}
+      end)
+    else
+      []
+    end
+  end
+
+  @doc """
+  Persists a single corpus binary under `<base_dir>/<target>/<sha256_16>.bin`.
+  Idempotent: does not overwrite if the file already exists.
+  """
+  @spec save_one(Path.t(), module() | String.t(), binary()) :: {:ok, Path.t()}
+  def save_one(base_dir, target, bin) when is_binary(bin) do
+    dir = target_dir(base_dir, target)
+    File.mkdir_p!(dir)
+    path = Path.join(dir, hash_hex(bin) <> ".bin")
+    unless File.exists?(path), do: File.write!(path, bin)
+    {:ok, path}
+  end
+
+  @doc "Persists a list of corpus binaries and returns their paths."
+  @spec save_all(Path.t(), module() | String.t(), [binary()]) :: [Path.t()]
+  def save_all(base_dir, target, entries) when is_list(entries) do
+    Enum.map(entries, fn bin ->
+      {:ok, path} = save_one(base_dir, target, bin)
+      path
+    end)
+  end
+
+  @doc "Writes a minimized crash reproducer to `<crashes_dir>/<target>/crash-<sha256_16>.bin`."
+  @spec save_crash(Path.t(), module() | String.t(), binary()) :: Path.t()
+  def save_crash(crashes_dir, target, bin) when is_binary(bin) do
+    dir = target_dir(crashes_dir, target)
+    File.mkdir_p!(dir)
+    path = Path.join(dir, "crash-" <> hash_hex(bin) <> ".bin")
+    File.write!(path, bin)
+    path
+  end
+
+  @doc """
+  Minimizes the on-disk corpus for `target` in `base_dir` via greedy set-cover
+  over covered `{module, line}` keys.
+
+  Prefers smaller inputs when two files cover the same number of new lines.
+  Redundant files are deleted from disk unless `dry_run: true` is passed.
+  """
+  @spec minimize(module(), Path.t(), keyword()) :: map()
+  def minimize(target, base_dir \\ default_dir(), opts \\ []) when is_atom(target) do
+    dry_run? = Keyword.get(opts, :dry_run, false)
+    mods = Target.modules(target)
+    Coverage.instrument!(mods)
+    Target.warmup(target)
+
+    files = load_with_paths(base_dir, target)
+    total_lines = Coverage.total_lines(mods)
+
+    scored =
+      Enum.map(files, fn {path, bin} ->
+        Coverage.reset(mods)
+        _ = Oracle.check(target, bin, check_atoms: false)
+        hits = Coverage.hit_set(mods)
+        %{path: path, size: byte_size(bin), hits: hits}
+      end)
+
+    universe =
+      Enum.reduce(scored, MapSet.new(), fn entry, acc ->
+        MapSet.union(acc, entry.hits)
+      end)
+
+    kept_entries = greedy_set_cover(scored, universe, [])
+    kept_paths = MapSet.new(kept_entries, & &1.path)
+    removed_entries = Enum.reject(scored, &MapSet.member?(kept_paths, &1.path))
+
+    unless dry_run? do
+      Enum.each(removed_entries, fn entry -> File.rm(entry.path) end)
+    end
+
+    %{
+      target: target,
+      target_name: Target.name(target),
+      before_count: length(scored),
+      after_count: length(kept_entries),
+      before_bytes: Enum.sum(Enum.map(scored, & &1.size)),
+      after_bytes: Enum.sum(Enum.map(kept_entries, & &1.size)),
+      lines_covered: MapSet.size(universe),
+      total_lines: total_lines,
+      kept_files: Enum.map(kept_entries, & &1.path),
+      removed_files: Enum.map(removed_entries, & &1.path),
+      dry_run: dry_run?
+    }
+  end
+
+  defp greedy_set_cover([], _uncovered, acc), do: Enum.reverse(acc)
+
+  defp greedy_set_cover(candidates, uncovered, acc) do
+    if MapSet.size(uncovered) == 0 do
+      Enum.reverse(acc)
+    else
+      best =
+        candidates
+        |> Enum.map(fn entry ->
+          gain = MapSet.size(MapSet.intersection(entry.hits, uncovered))
+          {gain, entry}
+        end)
+        |> Enum.filter(fn {gain, _} -> gain > 0 end)
+        |> Enum.min_by(fn {gain, entry} -> {-gain, entry.size, entry.path} end, fn -> nil end)
+
+      case best do
+        nil ->
+          Enum.reverse(acc)
+
+        {_gain, chosen} ->
+          remaining_uncovered = MapSet.difference(uncovered, chosen.hits)
+          remaining_candidates = Enum.reject(candidates, &(&1.path == chosen.path))
+          greedy_set_cover(remaining_candidates, remaining_uncovered, [chosen | acc])
+      end
+    end
+  end
+end

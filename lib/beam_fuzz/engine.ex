@@ -1,0 +1,419 @@
+defmodule BeamFuzz.Engine do
+  @moduledoc """
+  Coverage-guided fuzzing loop backed by OTP 27/28 native `:line_counters`.
+
+  Supports:
+    * Timed campaigns (`time_ms: 30_000`)
+    * Run-capped campaigns (`max_runs: 10_000`)
+    * Continuous campaigns (`time_ms: 0, max_runs: 0`) — runs until a crash is
+      found (unless `keep_going: true`) or interrupted with `Ctrl+C`, with
+      round-robin time slicing when multiple targets are selected.
+    * Immediate on-disk corpus persistence (`save_corpus: true`) so `Ctrl+C`
+      never loses discovered coverage-increasing inputs.
+  """
+
+  alias BeamFuzz.{Corpus, Coverage, Minimizer, Mutator, Oracle, Target}
+
+  @default_time_ms 5_000
+  @default_max_corpus 512
+  @default_max_saved_bytes 16_384
+  @default_status_interval_ms 5_000
+  @default_slice_ms 5_000
+
+  @doc """
+  Runs a fuzzing campaign across `targets` (a list of `BeamFuzz.Target` modules).
+
+  ## Options
+
+    * `:time_ms` — milliseconds per target (`0` = continuous until crash/Ctrl+C;
+      default `5_000`).
+    * `:max_runs` — maximum executions per target (`0` = unlimited; default `0`).
+    * `:seed` — integer PRNG seed (default random).
+    * `:corpus_dir` — directory for loading/saving corpus files (default `BeamFuzz.Corpus.default_dir/0`).
+    * `:crashes_dir` — directory for minimized crash reproducers (default `BeamFuzz.Corpus.default_crashes_dir/0`).
+    * `:save_corpus` — immediately persist coverage-increasing inputs to disk (default `false`).
+    * `:max_corpus` — max in-memory corpus entries per target (default `512`).
+    * `:max_saved_bytes` — max byte size of persisted corpus entries (default `16_384`).
+    * `:status_interval_ms` — periodic progress log interval in ms (`0` = silent; default `5_000`).
+    * `:slice_ms` — round-robin slice duration in continuous multi-target mode (default `5_000`).
+    * `:keep_going` — continue fuzzing after finding a crash, deduplicating by signature (default `false`).
+    * `:check_atoms` — enforce `:no_atom_leak` invariant (default `true`).
+    * `:io` — print banner, status lines, and summary (default `true`).
+
+  Returns `{:ok, results}` when 0 crashes are found, or `{:crashes, results}` when
+  at least one crash is discovered.
+  """
+  @spec run([module()], keyword()) :: {:ok, [map()]} | {:crashes, [map()]}
+  def run(targets, opts \\ []) when is_list(targets) and targets != [] do
+    seed =
+      Keyword.get_lazy(opts, :seed, fn ->
+        :erlang.phash2({System.os_time(), self(), make_ref()})
+      end)
+
+    cfg = %{
+      time_ms: Keyword.get(opts, :time_ms, @default_time_ms),
+      max_runs: Keyword.get(opts, :max_runs, 0),
+      seed: seed,
+      corpus_dir: Keyword.get_lazy(opts, :corpus_dir, &Corpus.default_dir/0),
+      crashes_dir: Keyword.get_lazy(opts, :crashes_dir, &Corpus.default_crashes_dir/0),
+      save_corpus?: Keyword.get(opts, :save_corpus, false),
+      max_corpus: Keyword.get(opts, :max_corpus, @default_max_corpus),
+      max_saved_bytes: Keyword.get(opts, :max_saved_bytes, @default_max_saved_bytes),
+      status_interval_ms: Keyword.get(opts, :status_interval_ms, @default_status_interval_ms),
+      slice_ms: Keyword.get(opts, :slice_ms, @default_slice_ms),
+      keep_going?: Keyword.get(opts, :keep_going, false),
+      check_atoms?: Keyword.get(opts, :check_atoms, true),
+      io?: Keyword.get(opts, :io, true)
+    }
+
+    all_mods = targets |> Enum.flat_map(&Target.modules/1) |> Enum.uniq()
+    Coverage.instrument!(all_mods)
+    Enum.each(targets, &Target.warmup/1)
+
+    continuous? = cfg.time_ms == 0 and cfg.max_runs == 0
+
+    if cfg.io? do
+      mode_str =
+        cond do
+          continuous? -> "continuous (Ctrl+C to stop)"
+          cfg.max_runs > 0 and cfg.time_ms == 0 -> "max_runs=#{cfg.max_runs}/target"
+          cfg.max_runs > 0 -> "time=#{div(cfg.time_ms, 1000)}s, max_runs=#{cfg.max_runs}/target"
+          true -> "time=#{format_duration(cfg.time_ms)}/target"
+        end
+
+      target_names = Enum.map_join(targets, ",", &Target.name/1)
+
+      IO.puts(
+        "BeamFuzz (OTP #{System.otp_release()} :line_counters, " <>
+          "seed=#{seed}, #{mode_str}, targets=#{target_names})"
+      )
+    end
+
+    rng = Mutator.seed_rng(seed)
+
+    states = Enum.map(targets, &init_target_state(&1, cfg))
+
+    {final_states, _rng} =
+      if continuous? and length(states) > 1 do
+        run_round_robin(states, rng, cfg)
+      else
+        Enum.map_reduce(states, rng, fn st, r ->
+          run_target_budget(st, r, cfg)
+        end)
+      end
+
+    summaries = Enum.map(final_states, &summarize/1)
+    total_crashes = Enum.sum(Enum.map(summaries, &length(&1.crashes)))
+
+    if cfg.io? do
+      total_execs = Enum.sum(Enum.map(summaries, & &1.execs))
+
+      if total_crashes == 0 do
+        IO.puts(
+          "\nOK: #{total_execs} total executions across #{length(targets)} target(s), 0 failures."
+        )
+      else
+        IO.puts(
+          :stderr,
+          "\nFAILED: #{total_crashes} crash(es) discovered (saved under #{cfg.crashes_dir})."
+        )
+      end
+    end
+
+    if total_crashes == 0, do: {:ok, summaries}, else: {:crashes, summaries}
+  end
+
+  defp init_target_state(target, cfg) do
+    mods = Target.modules(target)
+    target_name = Target.name(target)
+    seeds = Target.seeds(target)
+    disk_corpus = Corpus.load(cfg.corpus_dir, target_name)
+    initial_inputs = if seeds == [] and disk_corpus == [], do: [<<>>], else: seeds ++ disk_corpus
+    total_lines = Coverage.total_lines(mods)
+    now = System.monotonic_time(:millisecond)
+
+    state = %{
+      target: target,
+      target_name: target_name,
+      mods: mods,
+      dict_tuple: List.to_tuple(Target.dictionary(target)),
+      max_input_bytes: Target.max_input_bytes(target),
+      repair: Target.repair_fun(target),
+      repair_rate: Target.repair_rate(target),
+      corpus: [],
+      corpus_tuple: {},
+      corpus_hashes: MapSet.new(),
+      lines_hit: MapSet.new(),
+      cov_buckets: %{},
+      total_lines: total_lines,
+      execs: 0,
+      saved_count: 0,
+      crashes: [],
+      crash_sigs: MapSet.new(),
+      started_at_ms: now,
+      last_status_ms: now
+    }
+
+    # Reset coverage AFTER generating seeds so seed construction does not pollute counters.
+    Coverage.reset(mods)
+
+    state =
+      Enum.reduce(initial_inputs, state, fn input, acc ->
+        if stop_for_crash?(acc, cfg) do
+          acc
+        else
+          eval_input(acc, input, true, cfg)
+        end
+      end)
+
+    # Guarantee at least one entry in corpus_tuple even if all seeds crashed.
+    if tuple_size(state.corpus_tuple) == 0 do
+      add_to_corpus(state, <<>>, false, true, cfg)
+    else
+      state
+    end
+  end
+
+  defp run_target_budget(state, rng, cfg) do
+    deadline =
+      if cfg.time_ms > 0 do
+        System.monotonic_time(:millisecond) + cfg.time_ms
+      else
+        :infinity
+      end
+
+    {state2, rng2} = fuzz_loop(state, rng, deadline, cfg)
+
+    if cfg.io? do
+      print_status(state2, true)
+    end
+
+    {state2, rng2}
+  end
+
+  defp run_round_robin(states, rng, cfg) do
+    if Enum.any?(states, &stop_for_crash?(&1, cfg)) do
+      {states, rng}
+    else
+      {next_states, rng2} =
+        Enum.map_reduce(states, rng, fn st, r ->
+          if stop_for_crash?(st, cfg) do
+            {st, r}
+          else
+            slice_deadline = System.monotonic_time(:millisecond) + cfg.slice_ms
+            {st2, r2} = fuzz_loop(st, r, slice_deadline, cfg)
+            if cfg.io?, do: print_status(st2, false)
+            {st2, r2}
+          end
+        end)
+
+      if Enum.any?(next_states, &stop_for_crash?(&1, cfg)) do
+        {next_states, rng2}
+      else
+        run_round_robin(next_states, rng2, cfg)
+      end
+    end
+  end
+
+  defp fuzz_loop(state, rng, deadline, cfg) do
+    cond do
+      stop_for_crash?(state, cfg) ->
+        {state, rng}
+
+      cfg.max_runs > 0 and state.execs >= cfg.max_runs ->
+        {state, rng}
+
+      deadline != :infinity and System.monotonic_time(:millisecond) >= deadline ->
+        {state, rng}
+
+      true ->
+        {idx, rng} = :rand.uniform_s(tuple_size(state.corpus_tuple), rng)
+        base = elem(state.corpus_tuple, idx - 1)
+
+        {cand, rng} =
+          Mutator.mutate(base, rng,
+            corpus: state.corpus_tuple,
+            dictionary: state.dict_tuple,
+            max_bytes: state.max_input_bytes,
+            repair: state.repair,
+            repair_rate: state.repair_rate
+          )
+
+        state = eval_input(state, cand, false, cfg)
+        state = maybe_print_status(state, cfg)
+        fuzz_loop(state, rng, deadline, cfg)
+    end
+  end
+
+  defp eval_input(state, input, seed?, cfg) do
+    Coverage.reset(state.mods)
+
+    case Oracle.check(state.target, input, check_atoms: cfg.check_atoms?) do
+      :ok ->
+        {new_line?, new_bucket?, lines_hit, cov_buckets} =
+          Coverage.update(state.mods, state.lines_hit, state.cov_buckets)
+
+        state = %{
+          state
+          | execs: state.execs + 1,
+            lines_hit: lines_hit,
+            cov_buckets: cov_buckets
+        }
+
+        if new_line? or new_bucket? or seed? do
+          add_to_corpus(state, input, new_line?, seed?, cfg)
+        else
+          state
+        end
+
+      {:fail, reason} ->
+        sig = crash_signature(reason)
+
+        if MapSet.member?(state.crash_sigs, sig) do
+          %{state | execs: state.execs + 1}
+        else
+          minimized =
+            Minimizer.minimize(input, fn cand ->
+              case Oracle.check(state.target, cand, check_atoms: cfg.check_atoms?) do
+                {:fail, _} -> true
+                :ok -> false
+              end
+            end)
+
+          path = Corpus.save_crash(cfg.crashes_dir, state.target_name, minimized)
+
+          if cfg.io? do
+            preview = binary_part(minimized, 0, min(byte_size(minimized), 128))
+
+            IO.puts(
+              :stderr,
+              "\n[CRASH] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
+                "        input=#{byte_size(input)}B -> minimized=#{byte_size(minimized)}B\n" <>
+                "        saved=#{path}\n" <>
+                "        hex=#{Base.encode16(preview, case: :lower)}"
+            )
+          end
+
+          crash = %{
+            target: state.target,
+            target_name: state.target_name,
+            path: path,
+            reason: reason,
+            input: minimized,
+            original_size: byte_size(input),
+            minimized_size: byte_size(minimized)
+          }
+
+          %{
+            state
+            | execs: state.execs + 1,
+              crashes: [crash | state.crashes],
+              crash_sigs: MapSet.put(state.crash_sigs, sig)
+          }
+        end
+    end
+  end
+
+  defp add_to_corpus(state, input, new_line?, seed?, cfg) do
+    h = :crypto.hash(:sha256, input)
+
+    if MapSet.member?(state.corpus_hashes, h) do
+      state
+    else
+      corpus =
+        if length(state.corpus) >= cfg.max_corpus do
+          [input | Enum.take(Enum.sort_by(state.corpus, &byte_size/1), cfg.max_corpus - 1)]
+        else
+          [input | state.corpus]
+        end
+
+      saved_count =
+        if cfg.save_corpus? and new_line? and not seed? and
+             byte_size(input) <= cfg.max_saved_bytes do
+          {:ok, _path} = Corpus.save_one(cfg.corpus_dir, state.target_name, input)
+          state.saved_count + 1
+        else
+          state.saved_count
+        end
+
+      %{
+        state
+        | corpus: corpus,
+          corpus_tuple: List.to_tuple(corpus),
+          corpus_hashes: MapSet.put(state.corpus_hashes, h),
+          saved_count: saved_count
+      }
+    end
+  end
+
+  defp stop_for_crash?(state, cfg) do
+    not cfg.keep_going? and state.crashes != []
+  end
+
+  defp crash_signature({:crash, kind, reason, stack}) do
+    top = List.first(stack)
+    {:crash, kind, crash_reason_key(reason), top}
+  end
+
+  defp crash_signature({tag, _}) when is_atom(tag), do: tag
+  defp crash_signature({tag, _, _}) when is_atom(tag), do: tag
+  defp crash_signature(other), do: other
+
+  defp crash_reason_key(%{__struct__: struct}), do: struct
+  defp crash_reason_key(other), do: other
+
+  defp maybe_print_status(state, cfg) do
+    if cfg.io? and cfg.status_interval_ms > 0 and rem(state.execs, 256) == 0 do
+      now = System.monotonic_time(:millisecond)
+
+      if now - state.last_status_ms >= cfg.status_interval_ms do
+        print_status(state, false)
+        %{state | last_status_ms: now}
+      else
+        state
+      end
+    else
+      state
+    end
+  end
+
+  defp print_status(state, final?) do
+    elapsed_ms = max(System.monotonic_time(:millisecond) - state.started_at_ms, 1)
+    rate = round(state.execs * 1_000 / elapsed_ms)
+    hit = MapSet.size(state.lines_hit)
+    pct = if state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0
+    tag = if final?, do: "", else: " [live]"
+
+    IO.puts(
+      "  [#{state.target_name}]#{tag} " <>
+        "execs=#{state.execs} (#{rate}/s)  " <>
+        "lines=#{hit}/#{state.total_lines} (#{pct}%)  " <>
+        "corpus=#{length(state.corpus)}  " <>
+        "saved=#{state.saved_count}  " <>
+        "crashes=#{length(state.crashes)}"
+    )
+  end
+
+  defp summarize(state) do
+    elapsed_ms = max(System.monotonic_time(:millisecond) - state.started_at_ms, 1)
+    hit = MapSet.size(state.lines_hit)
+
+    %{
+      target: state.target,
+      target_name: state.target_name,
+      execs: state.execs,
+      elapsed_ms: elapsed_ms,
+      execs_per_sec: round(state.execs * 1_000 / elapsed_ms),
+      lines_hit: hit,
+      total_lines: state.total_lines,
+      coverage_pct:
+        if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),
+      corpus_size: length(state.corpus),
+      saved_count: state.saved_count,
+      crashes: Enum.reverse(state.crashes)
+    }
+  end
+
+  defp format_duration(ms) when rem(ms, 1000) == 0, do: "#{div(ms, 1000)}s"
+  defp format_duration(ms), do: "#{ms}ms"
+end
