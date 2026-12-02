@@ -293,7 +293,7 @@ defmodule BeamFuzz.Engine do
 
     # Guarantee at least one entry in scheduler even if all seeds crashed.
     if Scheduler.size(state.scheduler) == 0 do
-      add_to_corpus(state, <<>>, [], nil, false, false, true, cfg)
+      add_to_corpus(state, <<>>, [], nil, 1, false, false, true, cfg)
     else
       state
     end
@@ -552,8 +552,11 @@ defmodule BeamFuzz.Engine do
   defp eval_input(state, input, seed?, parent_id, cfg) do
     Coverage.reset(state.mods)
     if cfg.value_profile?, do: CmpLog.reset_value_profile()
+    reds_before = elem(Process.info(self(), :reductions), 1)
+    oracle_result = Oracle.check(state.target, input, check_atoms: cfg.check_atoms?)
+    reds_after = elem(Process.info(self(), :reductions), 1)
 
-    case Oracle.check(state.target, input, check_atoms: cfg.check_atoms?) do
+    case oracle_result do
       :ok ->
         {new_line?, new_ft?, lines_hit, cov_buckets, features, feat_hash} =
           if cfg.reduce_inputs? do
@@ -587,6 +590,8 @@ defmodule BeamFuzz.Engine do
         new_ft? = new_ft? or new_vp?
 
         if new_line? or new_ft? or seed? do
+          reds_used = reduction_cost_bucket(max(reds_after - reds_before, 1))
+
           scheduler =
             if parent_id != nil,
               do: Scheduler.record(state.scheduler, parent_id, :new_coverage),
@@ -606,7 +611,17 @@ defmodule BeamFuzz.Engine do
           hit_features = Coverage.hit_features(state.mods) ++ vp_hits
 
           state =
-            add_to_corpus(state, input, hit_features, feat_hash, new_line?, new_ft?, seed?, cfg)
+            add_to_corpus(
+              state,
+              input,
+              hit_features,
+              feat_hash,
+              reds_used,
+              new_line?,
+              new_ft?,
+              seed?,
+              cfg
+            )
 
           {state, (new_line? or new_ft?) and not seed?}
         else
@@ -619,7 +634,7 @@ defmodule BeamFuzz.Engine do
 
           state =
             if cfg.reduce_inputs? and feat_hash != nil do
-              maybe_reduce_existing(state, input, feat_hash, cfg)
+              maybe_reduce_existing(state, input, feat_hash, reds_after - reds_before, cfg)
             else
               state
             end
@@ -785,8 +800,11 @@ defmodule BeamFuzz.Engine do
 
           true ->
             Coverage.reset(st.mods)
+            reds_before = elem(Process.info(self(), :reductions), 1)
+            oracle_res = Oracle.check(st.target, cand, check_atoms: cfg.check_atoms?)
+            reds_after = elem(Process.info(self(), :reductions), 1)
 
-            case Oracle.check(st.target, cand, check_atoms: cfg.check_atoms?) do
+            case oracle_res do
               :ok ->
                 {nl?, nf?, lines_hit, cov_buckets, features, cand_hash} =
                   Coverage.update_features_with_hash(
@@ -807,10 +825,20 @@ defmodule BeamFuzz.Engine do
 
                 st =
                   if nl? or nf? do
+                    reds_used = reduction_cost_bucket(max(reds_after - reds_before, 1))
                     hit_features = Coverage.hit_features(st.mods)
 
                     st
-                    |> add_to_corpus(cand, hit_features, cand_hash, nl?, nf?, false, cfg)
+                    |> add_to_corpus(
+                      cand,
+                      hit_features,
+                      cand_hash,
+                      reds_used,
+                      nl?,
+                      nf?,
+                      false,
+                      cfg
+                    )
                     |> Map.update!(:cmplog_finds, &(&1 + 1))
                   else
                     st
@@ -929,7 +957,7 @@ defmodule BeamFuzz.Engine do
     end
   end
 
-  defp maybe_reduce_existing(state, input, feat_hash, cfg) do
+  defp maybe_reduce_existing(state, input, feat_hash, raw_reds, cfg) do
     case Scheduler.find_reducible(state.scheduler, feat_hash, byte_size(input)) do
       :none ->
         state
@@ -940,11 +968,18 @@ defmodule BeamFuzz.Engine do
             cand_fts = Coverage.hit_features(state.mods)
 
             if MapSet.equal?(MapSet.new(cand_fts), MapSet.new(existing.features)) do
+              reds_used = reduction_cost_bucket(max(raw_reds, 1))
+
               replace_and_maybe_persist(
                 state,
                 target_id,
                 input,
-                [features: cand_fts, feature_hash: feat_hash, trimmed?: existing.trimmed?],
+                [
+                  features: cand_fts,
+                  feature_hash: feat_hash,
+                  reductions: reds_used,
+                  trimmed?: existing.trimmed?
+                ],
                 cfg
               )
             else
@@ -956,6 +991,15 @@ defmodule BeamFuzz.Engine do
         end
     end
   end
+
+  # Quantize execution reductions into BEAM-timeslice log4 buckets (1 timeslice ≈ 4000 reds)
+  # so minor GC jitter never disturbs seeded determinism while multi-timeslice slow inputs
+  # are penalized in favored selection and energy scheduling.
+  defp reduction_cost_bucket(r) when r <= 4_096, do: 1
+  defp reduction_cost_bucket(r) when r <= 16_384, do: 4
+  defp reduction_cost_bucket(r) when r <= 65_536, do: 16
+  defp reduction_cost_bucket(r) when r <= 262_144, do: 64
+  defp reduction_cost_bucket(_r), do: 256
 
   defp replace_and_maybe_persist(state, entry_id, new_bin, replace_opts, cfg) do
     case Scheduler.replace(state.scheduler, entry_id, new_bin, replace_opts) do
@@ -1042,11 +1086,22 @@ defmodule BeamFuzz.Engine do
     %{state | scheduler: Scheduler.record(state.scheduler, parent_id, outcome)}
   end
 
-  defp add_to_corpus(state, input, hit_features, feat_hash, new_line?, new_ft?, seed?, cfg) do
+  defp add_to_corpus(
+         state,
+         input,
+         hit_features,
+         feat_hash,
+         reds_used,
+         new_line?,
+         new_ft?,
+         seed?,
+         cfg
+       ) do
     new_cov? = (new_line? or new_ft?) and not seed?
 
     case Scheduler.add(state.scheduler, input, hit_features, new_cov?,
            exec: state.execs,
+           reductions: reds_used,
            feature_hash: feat_hash,
            trimmed?: seed?
          ) do

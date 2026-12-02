@@ -265,4 +265,30 @@ defmodule BeamFuzz.SchedulerTest do
     assert [%{id: id}] = Scheduler.entries(sched)
     assert id == e1.id
   end
+
+  test "reduction-aware scheduling prefers fast entries in favored set and penalizes slow entries" do
+    sched = Scheduler.new(16)
+
+    # Small but very slow entry (5 bytes * 5000 reductions = 25000)
+    {:added, sched} =
+      Scheduler.add(sched, <<"slow!">>, [{Mod, 1, 1}], true, exec: 1, reductions: 5_000)
+
+    # Slightly larger but 100x faster entry (10 bytes * 50 reductions = 500)
+    {:added, sched} =
+      Scheduler.add(sched, <<"fast_input">>, [{Mod, 1, 1}], true, exec: 2, reductions: 50)
+
+    # Another normal fast entry on a different feature so average reductions stay moderate
+    {:added, sched} =
+      Scheduler.add(sched, <<"other">>, [{Mod, 2, 1}], true, exec: 3, reductions: 50)
+
+    [slow_e, fast_e, _other_e] = Scheduler.entries(sched)
+    refute slow_e.favored?
+    assert fast_e.favored?
+    assert slow_e.reductions == 5_000
+    assert fast_e.reductions == 50
+
+    w_slow = Scheduler.entry_weight(slow_e, sched.feature_freq, 10, true, 100)
+    w_fast = Scheduler.entry_weight(fast_e, sched.feature_freq, 10, true, 100)
+    assert w_fast > w_slow
+  end
 end
