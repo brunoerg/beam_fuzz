@@ -363,7 +363,8 @@ defmodule BeamFuzz.Engine do
             reason: reason,
             input: minimized,
             original_size: byte_size(input),
-            minimized_size: byte_size(minimized)
+            minimized_size: byte_size(minimized),
+            execs_at_crash: state.execs + 1
           }
 
           %{
@@ -526,6 +527,7 @@ defmodule BeamFuzz.Engine do
       coverage_pct:
         if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),
       corpus_size: Scheduler.size(state.scheduler),
+      corpus_bytes: Scheduler.total_bytes(state.scheduler),
       dict_size: tuple_size(state.dict_tuple),
       saved_count: state.saved_count,
       synced_count: state.synced_count,

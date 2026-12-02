@@ -49,6 +49,12 @@ defmodule BeamFuzz.Scheduler do
   @spec size(t()) :: non_neg_integer()
   def size(%__MODULE__{corpus_tuple: t}), do: tuple_size(t)
 
+  @doc "Returns the total byte size of all corpus entries currently held."
+  @spec total_bytes(t()) :: non_neg_integer()
+  def total_bytes(%__MODULE__{entries: entries}) do
+    Enum.reduce(entries, 0, fn entry, acc -> acc + entry.size end)
+  end
+
   @doc "Returns `true` if `hash` (SHA-256) is already in the corpus."
   @spec member?(t(), binary()) :: boolean()
   def member?(%__MODULE__{hashes: hashes}, hash), do: MapSet.member?(hashes, hash)

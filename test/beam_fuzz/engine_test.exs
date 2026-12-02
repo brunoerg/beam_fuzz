@@ -28,6 +28,8 @@ defmodule BeamFuzz.EngineTest do
     assert summary.crashes == []
     assert summary.lines_hit > 0
     assert summary.features >= summary.lines_hit
+    assert summary.corpus_size > 0
+    assert summary.corpus_bytes > 0
     assert summary.saved_count > 0
     assert length(Corpus.load(corpus_dir, CleanTarget)) == summary.saved_count
   end
@@ -56,6 +58,8 @@ defmodule BeamFuzz.EngineTest do
     assert [crash] = summary.crashes
     assert crash.input == "FUZZ"
     assert crash.minimized_size == 4
+    assert is_integer(crash.execs_at_crash) and crash.execs_at_crash > 0
+    assert crash.execs_at_crash <= summary.execs
     assert File.read!(crash.path) == "FUZZ"
   end
 end
