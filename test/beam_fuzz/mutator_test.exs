@@ -307,4 +307,38 @@ defmodule BeamFuzz.MutatorTest do
     assert tok_p == "PERS_TOK"
     assert String.contains?(out_p, "PERS_TOK")
   end
+
+  test "adapt_op_weights boosts productive operators while enforcing 0.2 weight floor" do
+    base = [bit_flip: 4, arith8: 4, truncate: 1, dict_manual: 6]
+
+    # With zero finds, returns base unchanged
+    assert Mutator.adapt_op_weights(%{bit_flip: {100, 0}}, base) == base
+
+    stats = %{
+      bit_flip: {100, 10},
+      arith8: {100, 5},
+      truncate: {100, 0},
+      dict_manual: {100, 0}
+    }
+
+    adapted = Map.new(Mutator.adapt_op_weights(stats, base))
+    # bit_flip (norm=1.0) gets full 4*10=40; truncate (norm=0.0) gets floor 0.2*1*10=2
+    assert adapted[:bit_flip] == 40
+    assert adapted[:arith8] == 24
+    assert adapted[:truncate] == 2
+    assert adapted[:dict_manual] == 12
+
+    # Compiled table works in mutate_one and keeps empty dict pools zero-weighted
+    compiled = Mutator.compile_op_weights(Map.to_list(adapted))
+    rng = Mutator.seed_rng(909)
+
+    {ops, _} =
+      Enum.map_reduce(1..200, rng, fn _, r ->
+        {_out, op, _tok, r2} = Mutator.mutate_one(<<"hello">>, r, op_weights: compiled)
+        {op, r2}
+      end)
+
+    refute :dict_manual in ops
+    assert :bit_flip in ops
+  end
 end

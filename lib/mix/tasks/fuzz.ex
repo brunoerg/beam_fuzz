@@ -29,6 +29,7 @@ defmodule Mix.Tasks.Fuzz do
     * `--no-atom-check` — disable `:no_atom_leak` invariant
     * `--no-auto-dict` — disable automatic BEAM bytecode literal dictionary extraction
     * `--cmplog` — enable comparison-feedback instrumentation (RedQueen-lite + TORC)
+    * `--adaptive-ops` — enable MOpt-lite adaptive operator weight updates
     * `--no-compile` — skip running `mix compile` before fuzzing
     * `--require <path>` — require extra target file(s) or directory (repeatable)
     * `--app-start` — start the OTP application before fuzzing (default: compile only)
@@ -54,6 +55,7 @@ defmodule Mix.Tasks.Fuzz do
     atom_check: :boolean,
     auto_dict: :boolean,
     cmplog: :boolean,
+    adaptive_ops: :boolean,
     compile: :boolean,
     require: :keep,
     app_start: :boolean
@@ -112,6 +114,7 @@ defmodule Mix.Tasks.Fuzz do
         check_atoms: Keyword.get(opts, :atom_check, true),
         auto_dictionary: Keyword.get(opts, :auto_dict, true),
         cmplog: Keyword.get(opts, :cmplog, false),
+        adaptive_ops: Keyword.get(opts, :adaptive_ops, false),
         require: require_paths,
         app_start: Keyword.get(opts, :app_start, false)
       ]
@@ -151,7 +154,8 @@ defmodule Mix.Tasks.Fuzz do
         keep_going: Keyword.get(opts, :keep_going, false),
         check_atoms: Keyword.get(opts, :atom_check, true),
         auto_dictionary: Keyword.get(opts, :auto_dict, true),
-        cmplog: Keyword.get(opts, :cmplog, false)
+        cmplog: Keyword.get(opts, :cmplog, false),
+        adaptive_ops: Keyword.get(opts, :adaptive_ops, false)
       ]
       |> maybe_put(:seed, Keyword.get(opts, :seed))
       |> maybe_put(:corpus_dir, Keyword.get(opts, :corpus))

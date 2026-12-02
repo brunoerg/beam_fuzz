@@ -71,6 +71,25 @@ defmodule BeamFuzz.Test.BenchParser do
       <<bxor(x * 37 + 19, 0xA5)>>
     end
   end
+
+  # Structured Erlang External Term Format (ETF) parser to exercise TermMutator.
+  def decode_etf_admin(bin) do
+    try do
+      case :erlang.binary_to_term(bin, [:safe]) do
+        %{cmd: :admin, level: n, tags: tags} when is_integer(n) and is_list(tags) ->
+          if n == 65_535 do
+            raise "etf admin level crash"
+          else
+            {:ok, length(tags)}
+          end
+
+        term ->
+          {:ok, term}
+      end
+    rescue
+      ArgumentError -> {:error, :invalid_etf}
+    end
+  end
 end
 
 defmodule BeamFuzz.Test.LengthConstCrashTarget do

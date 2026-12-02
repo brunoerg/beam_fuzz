@@ -51,7 +51,8 @@ defmodule BeamFuzz.Bench.MutationBench do
           runs: :integer,
           seeds: :string,
           only: :string,
-          cmplog: :boolean
+          cmplog: :boolean,
+          adaptive_ops: :boolean
         ]
       )
 
@@ -63,6 +64,7 @@ defmodule BeamFuzz.Bench.MutationBench do
     only_filter = parse_only(Keyword.get(opts, :only))
     runs_override = Keyword.get(opts, :runs)
     cmplog? = Keyword.get(opts, :cmplog, false)
+    adaptive_ops? = Keyword.get(opts, :adaptive_ops, false)
 
     targets =
       case only_filter do
@@ -83,7 +85,7 @@ defmodule BeamFuzz.Bench.MutationBench do
 
     IO.puts(
       "BeamFuzz Mutation Benchmark (OTP #{System.otp_release()}, " <>
-        "seeds=#{format_seeds(seeds)}, cmplog=#{cmplog?})\n"
+        "seeds=#{format_seeds(seeds)}, cmplog=#{cmplog?}, adaptive_ops=#{adaptive_ops?})\n"
     )
 
     {clean_targets, crash_targets} = Enum.split_with(targets, &(&1.kind == :clean))
@@ -92,7 +94,7 @@ defmodule BeamFuzz.Bench.MutationBench do
       crash_rows =
         Enum.map(crash_targets, fn spec ->
           max_runs = runs_override || @default_crash_runs
-          run_crash_target(spec, seeds, max_runs, cmplog?)
+          run_crash_target(spec, seeds, max_runs, cmplog?, adaptive_ops?)
         end)
 
       IO.puts("### Crash targets (execs to first crash; lower is better)\n")
@@ -113,7 +115,7 @@ defmodule BeamFuzz.Bench.MutationBench do
       clean_rows =
         Enum.map(clean_targets, fn spec ->
           max_runs = runs_override || @default_clean_runs
-          run_clean_target(spec, seeds, max_runs, cmplog?)
+          run_clean_target(spec, seeds, max_runs, cmplog?, adaptive_ops?)
         end)
 
       IO.puts("### Clean targets\n")
@@ -133,7 +135,7 @@ defmodule BeamFuzz.Bench.MutationBench do
     end
   end
 
-  defp run_crash_target(spec, seeds, max_runs, cmplog?) do
+  defp run_crash_target(spec, seeds, max_runs, cmplog?, adaptive_ops?) do
     samples =
       Enum.map(seeds, fn seed ->
         with_tmp_dir(fn tmp ->
@@ -148,7 +150,8 @@ defmodule BeamFuzz.Bench.MutationBench do
               save_corpus: false,
               status_interval_ms: 0
             ]
-            |> maybe_put_cmplog(cmplog?)
+            |> maybe_put_flag(:cmplog, cmplog?)
+            |> maybe_put_flag(:adaptive_ops, adaptive_ops?)
 
           case Engine.run([spec.module], engine_opts) do
             {:crashes, [summary]} ->
@@ -181,7 +184,7 @@ defmodule BeamFuzz.Bench.MutationBench do
     }
   end
 
-  defp run_clean_target(spec, seeds, max_runs, cmplog?) do
+  defp run_clean_target(spec, seeds, max_runs, cmplog?, adaptive_ops?) do
     summaries =
       Enum.map(seeds, fn seed ->
         with_tmp_dir(fn tmp ->
@@ -196,7 +199,8 @@ defmodule BeamFuzz.Bench.MutationBench do
               save_corpus: false,
               status_interval_ms: 0
             ]
-            |> maybe_put_cmplog(cmplog?)
+            |> maybe_put_flag(:cmplog, cmplog?)
+            |> maybe_put_flag(:adaptive_ops, adaptive_ops?)
 
           {_status, [summary]} = Engine.run([spec.module], engine_opts)
           summary
@@ -214,8 +218,8 @@ defmodule BeamFuzz.Bench.MutationBench do
     %{label: spec.label, max_runs: max_runs, metrics: metrics}
   end
 
-  defp maybe_put_cmplog(opts, false), do: opts
-  defp maybe_put_cmplog(opts, true), do: Keyword.put(opts, :cmplog, true)
+  defp maybe_put_flag(opts, _key, false), do: opts
+  defp maybe_put_flag(opts, key, true), do: Keyword.put(opts, key, true)
 
   defp with_tmp_dir(fun) do
     dir =

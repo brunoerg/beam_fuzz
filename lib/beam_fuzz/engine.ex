@@ -39,6 +39,7 @@ defmodule BeamFuzz.Engine do
   @default_cmplog_max_entries 256
   @default_cmplog_max_candidates 128
   @default_cmplog_max_torc 64
+  @default_adapt_every 50_000
 
   @doc """
   Runs a fuzzing campaign across `targets` (a list of `BeamFuzz.Target` modules).
@@ -77,6 +78,10 @@ defmodule BeamFuzz.Engine do
       (default `256`).
     * `:cmplog_max_candidates` — max input-to-state replacement candidates
       evaluated per stage (default `128`).
+    * `:adaptive_ops` — enable MOpt-lite adaptive operator weight updates from
+      `op_stats` (default `false`).
+    * `:adapt_every` — executions between adaptive operator weight updates when
+      `:adaptive_ops` is enabled (default `50_000`).
     * `:worker_id` — optional worker identifier (used by `BeamFuzz.Pool` to prefix logs).
     * `:io` — print banner, status lines, and summary (default `true`).
 
@@ -118,6 +123,8 @@ defmodule BeamFuzz.Engine do
       cmplog_max_candidates:
         Keyword.get(opts, :cmplog_max_candidates, @default_cmplog_max_candidates),
       cmplog_max_torc: Keyword.get(opts, :cmplog_max_torc, @default_cmplog_max_torc),
+      adaptive_ops?: Keyword.get(opts, :adaptive_ops, false),
+      adapt_every: Keyword.get(opts, :adapt_every, @default_adapt_every),
       worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
@@ -222,9 +229,14 @@ defmodule BeamFuzz.Engine do
       cmplog_finds: 0,
       auto_dict_count: length(auto_dict),
       op_stats: %{},
+      op_weights_table: nil,
+      last_adapt_exec: 0,
       max_input_bytes: Target.max_input_bytes(target),
       repair: Target.repair_fun(target),
       repair_rate: Target.repair_rate(target),
+      custom_mutate: Target.custom_mutate_fun(target),
+      custom_mutate_rate: Target.custom_mutate_rate(target),
+      crossover: Target.crossover_fun(target),
       scheduler: Scheduler.new(cfg.max_corpus),
       synced_files: synced_files,
       lines_hit: MapSet.new(),
@@ -368,19 +380,9 @@ defmodule BeamFuzz.Engine do
               {depth, rng} = Mutator.rand_range(rng, 1, cfg.mutate_depth)
               exec_step_chain(depth, base, parent_id, [], state, rng, cfg)
             else
-              {cand, rng} =
-                Mutator.mutate(base, rng,
-                  corpus: state.scheduler.corpus_tuple,
-                  dictionary: state.manual_dict_tuple,
-                  auto_dictionary: state.auto_dict_tuple,
-                  persistent_dictionary: state.persistent_dict_tuple,
-                  torc_dictionary: state.torc_dict_tuple,
-                  max_bytes: state.max_input_bytes,
-                  repair: state.repair,
-                  repair_rate: state.repair_rate
-                )
-
-              {state, _admitted?} = eval_input(state, cand, false, parent_id, cfg)
+              {cand, op, rng} = mutate_stacked(base, state, rng)
+              {state, admitted?} = eval_input(state, cand, false, parent_id, cfg)
+              state = if op != nil, do: record_op_stat(state, op, admitted?), else: state
               state = maybe_periodic_tasks(state, cfg)
               {state, rng}
             end
@@ -401,15 +403,7 @@ defmodule BeamFuzz.Engine do
         {state, rng}
 
       true ->
-        {cand, op, used_tok, rng} =
-          Mutator.mutate_one(cur, rng,
-            corpus: state.scheduler.corpus_tuple,
-            dictionary: state.manual_dict_tuple,
-            auto_dictionary: state.auto_dict_tuple,
-            persistent_dictionary: state.persistent_dict_tuple,
-            torc_dictionary: state.torc_dict_tuple,
-            max_bytes: state.max_input_bytes
-          )
+        {cand, op, used_tok, rng} = mutate_step(cur, state, rng)
 
         used_tokens =
           if is_binary(used_tok) and byte_size(used_tok) > 0,
@@ -432,6 +426,108 @@ defmodule BeamFuzz.Engine do
         state = maybe_periodic_tasks(state, cfg)
         exec_step_chain(steps_left - 1, cand, parent_id, used_tokens, state, rng, cfg)
     end
+  end
+
+  defp mutate_step(cur, state, rng) do
+    if state.custom_mutate != nil and state.custom_mutate_rate > 0.0 do
+      {roll, rng} = :rand.uniform_s(rng)
+
+      if roll <= state.custom_mutate_rate do
+        apply_custom_mutation(cur, state, rng)
+      else
+        byte_mutate_one(cur, state, rng)
+      end
+    else
+      byte_mutate_one(cur, state, rng)
+    end
+  end
+
+  defp mutate_stacked(base, state, rng) do
+    if state.custom_mutate != nil and state.custom_mutate_rate > 0.0 do
+      {roll, rng} = :rand.uniform_s(rng)
+
+      if roll <= state.custom_mutate_rate do
+        {cand, op, _tok, rng} = apply_custom_mutation(base, state, rng)
+
+        {cand, rng} =
+          Mutator.maybe_repair(cand, state.repair, state.repair_rate, state.max_input_bytes, rng)
+
+        {cand, op, rng}
+      else
+        {cand, rng} =
+          Mutator.mutate(base, rng,
+            corpus: state.scheduler.corpus_tuple,
+            dictionary: state.manual_dict_tuple,
+            auto_dictionary: state.auto_dict_tuple,
+            persistent_dictionary: state.persistent_dict_tuple,
+            torc_dictionary: state.torc_dict_tuple,
+            op_weights: state.op_weights_table,
+            max_bytes: state.max_input_bytes,
+            repair: state.repair,
+            repair_rate: state.repair_rate
+          )
+
+        {cand, nil, rng}
+      end
+    else
+      {cand, rng} =
+        Mutator.mutate(base, rng,
+          corpus: state.scheduler.corpus_tuple,
+          dictionary: state.manual_dict_tuple,
+          auto_dictionary: state.auto_dict_tuple,
+          persistent_dictionary: state.persistent_dict_tuple,
+          torc_dictionary: state.torc_dict_tuple,
+          op_weights: state.op_weights_table,
+          max_bytes: state.max_input_bytes,
+          repair: state.repair,
+          repair_rate: state.repair_rate
+        )
+
+      {cand, nil, rng}
+    end
+  end
+
+  defp apply_custom_mutation(cur, state, rng) do
+    corpus = state.scheduler.corpus_tuple
+
+    {do_xover?, rng} =
+      if state.crossover != nil and tuple_size(corpus) >= 2 do
+        {xroll, r2} = Mutator.rand_range(rng, 1, 5)
+        {xroll == 1, r2}
+      else
+        {false, rng}
+      end
+
+    if do_xover? do
+      {idx, rng} = Mutator.rand_range(rng, 0, tuple_size(corpus) - 1)
+      other = elem(corpus, idx)
+      {seed, rng} = :rand.uniform_s(0xFFFFFFFF, rng)
+      cand = clamp_input(state.crossover.(cur, other, seed), state.max_input_bytes)
+      {cand, :custom_crossover, nil, rng}
+    else
+      {seed, rng} = :rand.uniform_s(0xFFFFFFFF, rng)
+
+      cand =
+        clamp_input(state.custom_mutate.(cur, seed, state.max_input_bytes), state.max_input_bytes)
+
+      {cand, :custom_mutate, nil, rng}
+    end
+  end
+
+  defp byte_mutate_one(cur, state, rng) do
+    Mutator.mutate_one(cur, rng,
+      corpus: state.scheduler.corpus_tuple,
+      dictionary: state.manual_dict_tuple,
+      auto_dictionary: state.auto_dict_tuple,
+      persistent_dictionary: state.persistent_dict_tuple,
+      torc_dictionary: state.torc_dict_tuple,
+      op_weights: state.op_weights_table,
+      max_bytes: state.max_input_bytes
+    )
+  end
+
+  defp clamp_input(bin, max_bytes) when is_binary(bin) do
+    if byte_size(bin) > max_bytes, do: binary_part(bin, 0, max_bytes), else: bin
   end
 
   defp eval_input(state, input, seed?, parent_id, cfg) do
@@ -842,8 +938,20 @@ defmodule BeamFuzz.Engine do
   defp maybe_periodic_tasks(state, cfg) do
     if rem(state.execs, 256) == 0 do
       now = System.monotonic_time(:millisecond)
+      state = maybe_adapt_ops(state, cfg)
       state = maybe_sync_disk_corpus(state, now, cfg)
       maybe_print_status(state, now, cfg)
+    else
+      state
+    end
+  end
+
+  defp maybe_adapt_ops(state, cfg) do
+    if cfg.adaptive_ops? and cfg.adapt_every > 0 and
+         state.execs - state.last_adapt_exec >= cfg.adapt_every do
+      adapted = Mutator.adapt_op_weights(state.op_stats)
+      table = Mutator.compile_op_weights(adapted)
+      %{state | op_weights_table: table, last_adapt_exec: state.execs}
     else
       state
     end

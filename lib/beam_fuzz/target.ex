@@ -39,7 +39,7 @@ defmodule BeamFuzz.Target do
   reduction budget, memory budget) are violated.
   """
 
-  alias BeamFuzz.Oracle
+  alias BeamFuzz.{Oracle, TermMutator}
 
   @default_invariants [
     :no_crash,
@@ -49,6 +49,7 @@ defmodule BeamFuzz.Target do
 
   @default_max_input_bytes 65_536
   @default_repair_rate 0.25
+  @default_custom_mutate_rate 0.5
 
   @doc "Short filesystem-safe name for this target (used for corpus and crash directories)."
   @callback name() :: String.t()
@@ -83,6 +84,18 @@ defmodule BeamFuzz.Target do
   @doc "Probability in `0.0..1.0` with which `repair/1` is applied after mutation."
   @callback repair_rate() :: float()
 
+  @doc "Input format for structure-aware mutation (`:binary` default, or `:etf` for `BeamFuzz.TermMutator`)."
+  @callback input_format() :: :binary | :etf
+
+  @doc "Optional custom structure-aware mutator `(input, seed, max_bytes) :: binary()`."
+  @callback mutate(binary(), non_neg_integer(), pos_integer()) :: binary()
+
+  @doc "Probability in `0.0..1.0` with which custom/term mutation is chosen (default `0.5` when defined)."
+  @callback custom_mutate_rate() :: float()
+
+  @doc "Optional custom structure-aware crossover `(a, b, seed) :: binary()`."
+  @callback crossover(binary(), binary(), non_neg_integer()) :: binary()
+
   @doc "Optional one-time warm-up called before atom-count invariant checks begin."
   @callback warmup() :: any()
 
@@ -94,6 +107,10 @@ defmodule BeamFuzz.Target do
     max_input_bytes: 0,
     repair: 1,
     repair_rate: 0,
+    input_format: 0,
+    mutate: 3,
+    custom_mutate_rate: 0,
+    crossover: 3,
     warmup: 0
   ]
 
@@ -113,6 +130,8 @@ defmodule BeamFuzz.Target do
       @beam_fuzz_auto_dictionary Keyword.get(opts, :auto_dictionary, true)
       @beam_fuzz_max_input_bytes Keyword.get(opts, :max_input_bytes, default_max_input_bytes)
       @beam_fuzz_repair_rate Keyword.get(opts, :repair_rate, default_repair_rate)
+      @beam_fuzz_input_format Keyword.get(opts, :input_format, :binary)
+      @beam_fuzz_custom_mutate_rate Keyword.get(opts, :custom_mutate_rate)
 
       @impl BeamFuzz.Target
       def name, do: @beam_fuzz_name
@@ -136,6 +155,16 @@ defmodule BeamFuzz.Target do
       def repair_rate, do: @beam_fuzz_repair_rate
 
       @impl BeamFuzz.Target
+      def input_format, do: @beam_fuzz_input_format
+
+      if @beam_fuzz_custom_mutate_rate != nil do
+        @impl BeamFuzz.Target
+        def custom_mutate_rate, do: @beam_fuzz_custom_mutate_rate
+
+        defoverridable custom_mutate_rate: 0
+      end
+
+      @impl BeamFuzz.Target
       def warmup, do: :ok
 
       defoverridable name: 0,
@@ -145,6 +174,7 @@ defmodule BeamFuzz.Target do
                      auto_dictionary?: 0,
                      max_input_bytes: 0,
                      repair_rate: 0,
+                     input_format: 0,
                      warmup: 0
     end
   end
@@ -227,6 +257,55 @@ defmodule BeamFuzz.Target do
     if function_exported?(target, :repair_rate, 0),
       do: target.repair_rate(),
       else: @default_repair_rate
+  end
+
+  @doc "Returns the declared input format (`:binary` or `:etf`) for `target`."
+  @spec input_format(module()) :: :binary | :etf
+  def input_format(target) when is_atom(target) do
+    if function_exported?(target, :input_format, 0),
+      do: target.input_format(),
+      else: :binary
+  end
+
+  @doc """
+  Returns the custom mutator function `(binary, seed, max_bytes -> binary)` for
+  `target` if `mutate/3` is exported or `input_format: :etf` is configured,
+  otherwise `nil`.
+  """
+  @spec custom_mutate_fun(module()) ::
+          (binary(), non_neg_integer(), pos_integer() -> binary()) | nil
+  def custom_mutate_fun(target) when is_atom(target) do
+    cond do
+      function_exported?(target, :mutate, 3) -> &target.mutate/3
+      input_format(target) == :etf -> &TermMutator.mutate/3
+      true -> nil
+    end
+  end
+
+  @doc """
+  Returns the custom mutation probability for `target` (`0.5` by default when a
+  custom mutator or `:etf` input format is active, `0.0` otherwise).
+  """
+  @spec custom_mutate_rate(module()) :: float()
+  def custom_mutate_rate(target) when is_atom(target) do
+    cond do
+      function_exported?(target, :custom_mutate_rate, 0) -> target.custom_mutate_rate()
+      custom_mutate_fun(target) != nil -> @default_custom_mutate_rate
+      true -> 0.0
+    end
+  end
+
+  @doc """
+  Returns the custom crossover function `(a, b, seed -> binary)` for `target` if
+  `crossover/3` is exported or `input_format: :etf` is configured, otherwise `nil`.
+  """
+  @spec crossover_fun(module()) :: (binary(), binary(), non_neg_integer() -> binary()) | nil
+  def crossover_fun(target) when is_atom(target) do
+    cond do
+      function_exported?(target, :crossover, 3) -> &target.crossover/3
+      input_format(target) == :etf -> &TermMutator.crossover/3
+      true -> nil
+    end
   end
 
   @doc "Runs `target.warmup/0` and ensures all target modules are loaded."

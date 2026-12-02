@@ -213,6 +213,103 @@ defmodule BeamFuzz.Mutator do
   @spec default_op_weights() :: [{op(), pos_integer()}]
   def default_op_weights, do: @default_op_weights
 
+  @doc """
+  Computes adapted operator weights (MOpt-lite) from `op_stats` (`%{op => {uses, finds}}`).
+
+  Each operator weight is computed as:
+
+      w_i = floor_i + (default_i - floor_i) * normalized(finds_i / uses_i)
+
+  where `floor_i = floor_ratio * default_i` (default `floor_ratio: 0.2`) so no
+  operator is ever starved. Returns integer weights scaled by `scale` (default
+  `10`) to preserve fractional precision. If no operator has recorded any finds,
+  returns `base_weights` unchanged.
+  """
+  @spec adapt_op_weights(
+          %{optional(op()) => {non_neg_integer(), non_neg_integer()}},
+          [{op(), pos_integer()}],
+          keyword()
+        ) :: [{op(), pos_integer()}]
+  def adapt_op_weights(op_stats, base_weights \\ @default_op_weights, opts \\ [])
+      when is_map(op_stats) and is_list(base_weights) do
+    floor_ratio = Keyword.get(opts, :floor, 0.2)
+    scale = Keyword.get(opts, :scale, 10)
+
+    rates =
+      Enum.map(base_weights, fn {op, default_w} ->
+        rate =
+          case Map.fetch(op_stats, op) do
+            {:ok, {uses, finds}} when uses > 0 and finds > 0 -> finds / uses
+            _ -> 0.0
+          end
+
+        {op, default_w, rate}
+      end)
+
+    max_rate =
+      rates
+      |> Enum.map(&elem(&1, 2))
+      |> Enum.max(fn -> 0.0 end)
+
+    if max_rate <= 0.0 do
+      base_weights
+    else
+      Enum.map(rates, fn {op, default_w, rate} ->
+        norm = rate / max_rate
+        floor_w = floor_ratio * default_w
+        adapted = floor_w + (default_w - floor_w) * norm
+        {op, max(round(adapted * scale), 1)}
+      end)
+    end
+  end
+
+  @doc """
+  Precompiles a `[{op, weight}]` table into an O(1) lookup map across all 16
+  combinations of empty/non-empty dictionary pools. Pass the returned value as
+  `op_weights:` to `mutate_one/3` or `mutate/3` to avoid per-call table builds.
+  """
+  @spec compile_op_weights([{op(), non_neg_integer()}]) :: {:compiled, map()}
+  def compile_op_weights(weights) when is_list(weights) do
+    tables =
+      for m? <- [false, true],
+          a? <- [false, true],
+          p? <- [false, true],
+          t? <- [false, true],
+          into: %{} do
+        {cum_rev, total} =
+          Enum.reduce(weights, {[], 0}, fn
+            {op, w}, {acc, sum} when is_integer(w) and w > 0 ->
+              enabled? =
+                case op do
+                  :dict_manual -> m?
+                  :dict -> m?
+                  :dict_auto -> a?
+                  :dict_persistent -> p?
+                  :dict_torc -> t?
+                  _ -> true
+                end
+
+              if enabled? do
+                next = sum + w
+                {[{next, op} | acc], next}
+              else
+                {acc, sum}
+              end
+
+            _, acc ->
+              acc
+          end)
+
+        if total > 0 do
+          {{m?, a?, p?, t?}, {cum_rev |> Enum.reverse() |> List.to_tuple(), total}}
+        else
+          {{m?, a?, p?, t?}, Map.fetch!(@default_cum_tables, {m?, a?, p?, t?})}
+        end
+      end
+
+    {:compiled, tables}
+  end
+
   @doc "Creates a deterministic `:exsss` PRNG state from an integer seed."
   @spec seed_rng(integer()) :: :rand.state()
   def seed_rng(seed) when is_integer(seed) do
@@ -395,6 +492,13 @@ defmodule BeamFuzz.Mutator do
   defp pick_op(nil, {dm, da, dp, dt}, rng) do
     key = {tuple_size(dm) > 0, tuple_size(da) > 0, tuple_size(dp) > 0, tuple_size(dt) > 0}
     {cum_table, total} = Map.fetch!(@default_cum_tables, key)
+    {roll, rng2} = :rand.uniform_s(total, rng)
+    {lookup_cum(cum_table, 0, roll), rng2}
+  end
+
+  defp pick_op({:compiled, tables}, {dm, da, dp, dt}, rng) do
+    key = {tuple_size(dm) > 0, tuple_size(da) > 0, tuple_size(dp) > 0, tuple_size(dt) > 0}
+    {cum_table, total} = Map.fetch!(tables, key)
     {roll, rng2} = :rand.uniform_s(total, rng)
     {lookup_cum(cum_table, 0, roll), rng2}
   end

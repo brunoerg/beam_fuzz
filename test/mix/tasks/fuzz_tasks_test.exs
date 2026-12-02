@@ -180,6 +180,7 @@ defmodule Mix.Tasks.FuzzTasksTest do
         Mix.Tasks.Fuzz.run([
           "demo_clean",
           "--cmplog",
+          "--adaptive-ops",
           "--time",
           "0",
           "--max-runs",

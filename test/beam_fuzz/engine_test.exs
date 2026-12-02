@@ -124,4 +124,28 @@ defmodule BeamFuzz.EngineTest do
     assert with_trim.features >= no_trim.features
     assert with_trim.corpus_bytes <= no_trim.corpus_bytes
   end
+
+  @tag :tmp_dir
+  test "adaptive_ops: true runs deterministically and updates weights periodically", %{
+    tmp_dir: tmp_dir
+  } do
+    run = fn tag ->
+      {:ok, [sum]} =
+        Engine.run([CleanTarget],
+          max_runs: 1_024,
+          time_ms: 0,
+          seed: 31,
+          adaptive_ops: true,
+          adapt_every: 256,
+          corpus_dir: Path.join(tmp_dir, "c_adapt_#{tag}"),
+          crashes_dir: Path.join(tmp_dir, "cr_adapt_#{tag}"),
+          status_interval_ms: 0,
+          io: false
+        )
+
+      {sum.execs, sum.features, sum.op_stats}
+    end
+
+    assert run.(1) == run.(2)
+  end
 end
