@@ -65,4 +65,12 @@ defmodule BeamFuzz.Test.DemoParser do
   end
 
   def decode_leaky(_), do: {:error, :invalid}
+
+  # Single-shot 8-byte magic check (1 / 2^64 blind probability) that BEAM
+  # bytecode auto-dictionary extraction cracks in milliseconds.
+  def decode_magic_header(<<"BEAMFUZZ", _rest::binary>>) do
+    raise "auto-dict magic header crash"
+  end
+
+  def decode_magic_header(_), do: {:error, :bad_magic}
 end

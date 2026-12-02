@@ -14,7 +14,7 @@ defmodule BeamFuzz.Engine do
       worker processes share newly discovered coverage-increasing inputs.
   """
 
-  alias BeamFuzz.{Corpus, Coverage, Minimizer, Mutator, Oracle, Target}
+  alias BeamFuzz.{Corpus, Coverage, Dictionary, Minimizer, Mutator, Oracle, Target}
 
   @default_time_ms 5_000
   @default_max_corpus 512
@@ -71,6 +71,7 @@ defmodule BeamFuzz.Engine do
       slice_ms: Keyword.get(opts, :slice_ms, @default_slice_ms),
       keep_going?: Keyword.get(opts, :keep_going, false),
       check_atoms?: Keyword.get(opts, :check_atoms, true),
+      auto_dictionary?: Keyword.get(opts, :auto_dictionary, true),
       worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
@@ -150,11 +151,23 @@ defmodule BeamFuzz.Engine do
     total_lines = Coverage.total_lines(mods)
     now = System.monotonic_time(:millisecond)
 
+    manual_dict = Target.dictionary(target)
+
+    auto_dict =
+      if cfg.auto_dictionary? and Target.auto_dictionary?(target) do
+        Dictionary.extract(mods)
+      else
+        []
+      end
+
+    merged_dict = Enum.uniq(manual_dict ++ auto_dict)
+
     state = %{
       target: target,
       target_name: target_name,
       mods: mods,
-      dict_tuple: List.to_tuple(Target.dictionary(target)),
+      dict_tuple: List.to_tuple(merged_dict),
+      auto_dict_count: length(auto_dict),
       max_input_bytes: Target.max_input_bytes(target),
       repair: Target.repair_fun(target),
       repair_rate: Target.repair_rate(target),
@@ -520,6 +533,7 @@ defmodule BeamFuzz.Engine do
       coverage_pct:
         if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),
       corpus_size: length(state.corpus),
+      dict_size: tuple_size(state.dict_tuple),
       saved_count: state.saved_count,
       synced_count: state.synced_count,
       crashes: Enum.reverse(state.crashes)

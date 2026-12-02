@@ -114,6 +114,7 @@ defmodule BeamFuzz.Pool do
     sync_s = Keyword.get(opts, :sync_interval_s, 2)
     keep_going? = Keyword.get(opts, :keep_going, false)
     check_atoms? = Keyword.get(opts, :check_atoms, true)
+    auto_dictionary? = Keyword.get(opts, :auto_dictionary, true)
     require_paths = Keyword.get(opts, :require, [])
     app_start? = Keyword.get(opts, :app_start, false)
     io? = Keyword.get(opts, :io, true)
@@ -170,6 +171,7 @@ defmodule BeamFuzz.Pool do
               status_interval_ms: max(status_s, 0) * 1_000,
               keep_going: keep_going?,
               check_atoms: check_atoms?,
+              auto_dictionary: auto_dictionary?,
               io: true
             ]
           }
