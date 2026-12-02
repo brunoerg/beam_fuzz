@@ -201,7 +201,7 @@ defmodule BeamFuzz.Engine do
         if stop_for_crash?(acc, cfg) do
           acc
         else
-          eval_input(acc, input, true, cfg)
+          eval_input(acc, input, true, nil, cfg)
         end
       end)
 
@@ -287,7 +287,7 @@ defmodule BeamFuzz.Engine do
         {state, rng}
 
       true ->
-        {base, rng} = Scheduler.pick(state.scheduler, rng)
+        {parent_id, base, rng} = Scheduler.pick_entry(state.scheduler, rng)
 
         {cand, rng} =
           Mutator.mutate(base, rng,
@@ -298,13 +298,13 @@ defmodule BeamFuzz.Engine do
             repair_rate: state.repair_rate
           )
 
-        state = eval_input(state, cand, false, cfg)
+        state = eval_input(state, cand, false, parent_id, cfg)
         state = maybe_periodic_tasks(state, cfg)
         fuzz_loop(state, rng, deadline, cfg)
     end
   end
 
-  defp eval_input(state, input, seed?, cfg) do
+  defp eval_input(state, input, seed?, parent_id, cfg) do
     Coverage.reset(state.mods)
 
     case Oracle.check(state.target, input, check_atoms: cfg.check_atoms?) do
@@ -312,22 +312,34 @@ defmodule BeamFuzz.Engine do
         {new_line?, new_ft?, lines_hit, cov_buckets, features} =
           Coverage.update_features(state.mods, state.lines_hit, state.cov_buckets, state.features)
 
-        state = %{
-          state
-          | execs: state.execs + 1,
-            lines_hit: lines_hit,
-            cov_buckets: cov_buckets,
-            features: features
-        }
-
         if new_line? or new_ft? or seed? do
-          probes = Coverage.hit_probes(state.mods)
-          add_to_corpus(state, input, probes, new_line?, new_ft?, seed?, cfg)
+          scheduler =
+            if parent_id != nil,
+              do: Scheduler.record(state.scheduler, parent_id, :new_coverage),
+              else: state.scheduler
+
+          state = %{
+            state
+            | execs: state.execs + 1,
+              lines_hit: lines_hit,
+              cov_buckets: cov_buckets,
+              features: features,
+              scheduler: scheduler
+          }
+
+          hit_features = Coverage.hit_features(state.mods)
+          add_to_corpus(state, input, hit_features, new_line?, new_ft?, seed?, cfg)
         else
-          state
+          scheduler =
+            if parent_id != nil,
+              do: Scheduler.record(state.scheduler, parent_id, :nothing),
+              else: state.scheduler
+
+          %{state | execs: state.execs + 1, scheduler: scheduler}
         end
 
       {:fail, reason} ->
+        state = record_parent(state, parent_id, :nothing)
         sig = crash_signature(reason)
 
         if MapSet.member?(state.crash_sigs, sig) do
@@ -377,8 +389,16 @@ defmodule BeamFuzz.Engine do
     end
   end
 
-  defp add_to_corpus(state, input, probes, new_line?, new_ft?, seed?, cfg) do
-    case Scheduler.add(state.scheduler, input, probes, new_line? and not seed?) do
+  defp record_parent(state, nil, _outcome), do: state
+
+  defp record_parent(state, parent_id, outcome) do
+    %{state | scheduler: Scheduler.record(state.scheduler, parent_id, outcome)}
+  end
+
+  defp add_to_corpus(state, input, hit_features, new_line?, new_ft?, seed?, cfg) do
+    new_cov? = (new_line? or new_ft?) and not seed?
+
+    case Scheduler.add(state.scheduler, input, hit_features, new_cov?, exec: state.execs) do
       {:duplicate, _sched} ->
         state
 
@@ -440,7 +460,7 @@ defmodule BeamFuzz.Engine do
                       if Scheduler.member?(acc.scheduler, h) do
                         acc
                       else
-                        acc = eval_input(acc, bin, true, cfg)
+                        acc = eval_input(acc, bin, true, nil, cfg)
                         %{acc | synced_count: acc.synced_count + 1}
                       end
 
