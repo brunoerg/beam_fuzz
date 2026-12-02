@@ -121,6 +121,15 @@ defmodule BeamFuzz.Test.BenchParser do
   end
 
   def decode_xor_derived(_), do: {:error, :too_short}
+
+  # Hangs via blocking receive when input begins with <<"HANG">>.
+  def decode_hang(<<"HANG", _rest::binary>>) do
+    receive do
+      :never -> :ok
+    end
+  end
+
+  def decode_hang(_), do: :ok
 end
 
 defmodule BeamFuzz.Test.LengthConstCrashTarget do

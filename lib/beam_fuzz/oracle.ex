@@ -15,6 +15,9 @@ defmodule BeamFuzz.Oracle do
     * `{:memory, opts}` — enforces a linear process-heap growth budget
       `floor + byte_size(input) * per_byte` (in bytes) to catch memory
       amplification bugs. Defaults: `floor: 1_048_576, per_byte: 1_024`.
+    * `{:timeout, ms}` — executes the target in an isolated monitored process
+      and kills it if it does not return within `ms` milliseconds (catches
+      infinite loops and blocking `receive` hangs).
 
   ## Binary-retention and streaming helpers
 
@@ -30,6 +33,7 @@ defmodule BeamFuzz.Oracle do
           | :no_atom_leak
           | {:reductions, keyword()}
           | {:memory, keyword()}
+          | {:timeout, pos_integer()}
 
   @default_invariants [
     :no_crash,
@@ -47,6 +51,7 @@ defmodule BeamFuzz.Oracle do
 
     * `:invariants` — overrides target invariants (required/defaulted when passing a function).
     * `:check_atoms` — boolean (default `true`). Set `false` inside `async: true` tests.
+    * `:timeout_ms` — optional hard execution timeout in milliseconds (overrides `{:timeout, ms}` invariant when set).
   """
   @spec check(module() | (binary() -> any()), binary(), keyword()) :: :ok | {:fail, term()}
   def check(target, input, opts \\ []) when is_binary(input) do
@@ -64,8 +69,27 @@ defmodule BeamFuzz.Oracle do
     no_crash? = :no_crash in invariants
     red_opts = find_tuple_opt(invariants, :reductions)
     mem_opts = find_tuple_opt(invariants, :memory)
+    timeout_ms = Keyword.get(opts, :timeout_ms) || find_timeout_opt(invariants)
 
     atoms_before = if check_atoms?, do: :erlang.system_info(:atom_count), else: 0
+
+    exec_result =
+      if is_integer(timeout_ms) and timeout_ms > 0 do
+        run_with_timeout(fun, input, no_crash?, red_opts, mem_opts, timeout_ms)
+      else
+        run_in_process(fun, input, no_crash?, red_opts, mem_opts)
+      end
+
+    case exec_result do
+      {:fail, _} = fail ->
+        fail
+
+      :ok ->
+        check_atoms(check_atoms?, atoms_before)
+    end
+  end
+
+  defp run_in_process(fun, input, no_crash?, red_opts, mem_opts) do
     reds_before = if red_opts != nil, do: elem(Process.info(self(), :reductions), 1), else: 0
     mem_before = if mem_opts != nil, do: elem(Process.info(self(), :memory), 1), else: 0
 
@@ -86,11 +110,47 @@ defmodule BeamFuzz.Oracle do
         fail
 
       :ok ->
-        with :ok <- check_atoms(check_atoms?, atoms_before),
-             :ok <- check_reductions(red_opts, reds_before, byte_size(input)),
+        with :ok <- check_reductions(red_opts, reds_before, byte_size(input)),
              :ok <- check_memory(mem_opts, mem_before, byte_size(input)) do
           :ok
         end
+    end
+  end
+
+  defp run_with_timeout(fun, input, no_crash?, red_opts, mem_opts, timeout_ms) do
+    parent = self()
+    ref = make_ref()
+
+    {pid, mref} =
+      spawn_monitor(fn ->
+        res = run_in_process(fun, input, no_crash?, red_opts, mem_opts)
+        send(parent, {ref, res})
+      end)
+
+    receive do
+      {^ref, res} ->
+        Process.demonitor(mref, [:flush])
+        res
+
+      {:DOWN, ^mref, :process, ^pid, reason} ->
+        {:fail, {:crash, :exit, reason, []}}
+    after
+      timeout_ms ->
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^mref, :process, ^pid, _reason} -> :ok
+        after
+          1_000 -> Process.demonitor(mref, [:flush])
+        end
+
+        receive do
+          {^ref, _late} -> :ok
+        after
+          0 -> :ok
+        end
+
+        {:fail, {:timeout, timeout_ms}}
     end
   end
 
@@ -198,6 +258,13 @@ defmodule BeamFuzz.Oracle do
     Enum.find_value(invariants, fn
       {^key, opts} when is_list(opts) -> opts
       ^key -> []
+      _ -> nil
+    end)
+  end
+
+  defp find_timeout_opt(invariants) do
+    Enum.find_value(invariants, fn
+      {:timeout, ms} when is_integer(ms) and ms > 0 -> ms
       _ -> nil
     end)
   end

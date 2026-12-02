@@ -21,6 +21,8 @@ defmodule Mix.Tasks.Fuzz do
     * `--seed <int>` — PRNG seed for reproducible runs
     * `--corpus <dir>` — corpus directory (default: `$FUZZ_CORPUS_DIR` or `tmp/fuzz_corpus`)
     * `--crashes <dir>` — crash reproducer directory (default: `$FUZZ_CRASHES_DIR` or `tmp/fuzz_crashes`)
+    * `--hangs <dir>` — hang/timeout reproducer directory (default: `$FUZZ_HANGS_DIR` or `tmp/fuzz_hangs`)
+    * `--timeout <ms>` — hard per-execution timeout in milliseconds (catches hangs/infinite loops)
     * `--save-corpus` — immediately persist coverage-increasing inputs to `--corpus`
     * `--max-corpus <n>` — max in-memory corpus entries per target (default: `512`)
     * `--status-interval <seconds>` — live progress interval (default: `5`; `0` = quiet)
@@ -48,6 +50,8 @@ defmodule Mix.Tasks.Fuzz do
     seed: :integer,
     corpus: :string,
     crashes: :string,
+    hangs: :string,
+    timeout: :integer,
     save_corpus: :boolean,
     sync_corpus: :boolean,
     max_corpus: :integer,
@@ -127,6 +131,8 @@ defmodule Mix.Tasks.Fuzz do
       |> maybe_put(:seed, Keyword.get(opts, :seed))
       |> maybe_put(:corpus_dir, Keyword.get(opts, :corpus))
       |> maybe_put(:crashes_dir, Keyword.get(opts, :crashes))
+      |> maybe_put(:hangs_dir, Keyword.get(opts, :hangs))
+      |> maybe_put(:timeout_ms, Keyword.get(opts, :timeout))
 
     case Pool.run(targets, pool_opts) do
       {:ok, _agg} ->
@@ -167,6 +173,8 @@ defmodule Mix.Tasks.Fuzz do
       |> maybe_put(:seed, Keyword.get(opts, :seed))
       |> maybe_put(:corpus_dir, Keyword.get(opts, :corpus))
       |> maybe_put(:crashes_dir, Keyword.get(opts, :crashes))
+      |> maybe_put(:hangs_dir, Keyword.get(opts, :hangs))
+      |> maybe_put(:timeout_ms, Keyword.get(opts, :timeout))
 
     case Engine.run(targets, engine_opts) do
       {:ok, _summaries} ->

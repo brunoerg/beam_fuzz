@@ -111,6 +111,8 @@ defmodule BeamFuzz.Pool do
 
     corpus_dir = Keyword.get_lazy(opts, :corpus_dir, &Corpus.default_dir/0)
     crashes_dir = Keyword.get_lazy(opts, :crashes_dir, &Corpus.default_crashes_dir/0)
+    hangs_dir = Keyword.get_lazy(opts, :hangs_dir, &Corpus.default_hangs_dir/0)
+    timeout_ms = Keyword.get(opts, :timeout_ms)
     save_corpus? = Keyword.get(opts, :save_corpus, false)
     max_corpus = Keyword.get(opts, :max_corpus, 512)
     status_s = Keyword.get(opts, :status_interval_s, 5)
@@ -188,6 +190,8 @@ defmodule BeamFuzz.Pool do
               max_runs: worker_max_runs,
               corpus_dir: sync_dir,
               crashes_dir: crashes_dir,
+              hangs_dir: hangs_dir,
+              timeout_ms: timeout_ms,
               save_corpus: true,
               sync_corpus: true,
               sync_interval_ms: max(sync_s, 1) * 1_000,

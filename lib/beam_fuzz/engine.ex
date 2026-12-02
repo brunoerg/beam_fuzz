@@ -53,6 +53,8 @@ defmodule BeamFuzz.Engine do
     * `:seed` — integer PRNG seed (default random).
     * `:corpus_dir` — directory for loading/saving corpus files (default `BeamFuzz.Corpus.default_dir/0`).
     * `:crashes_dir` — directory for minimized crash reproducers (default `BeamFuzz.Corpus.default_crashes_dir/0`).
+    * `:hangs_dir` — directory for timeout/hang reproducers (default `BeamFuzz.Corpus.default_hangs_dir/0`).
+    * `:timeout_ms` — optional per-execution hard timeout in ms (catches infinite loops & blocking receives; default `nil`).
     * `:save_corpus` — immediately persist coverage-increasing inputs to disk (default `false`).
     * `:sync_corpus` — periodically import unseen `.bin` files from `:corpus_dir` (default `false`).
     * `:sync_interval_ms` — disk corpus sync interval in ms (default `2_000`).
@@ -108,6 +110,8 @@ defmodule BeamFuzz.Engine do
       seed: seed,
       corpus_dir: Keyword.get_lazy(opts, :corpus_dir, &Corpus.default_dir/0),
       crashes_dir: Keyword.get_lazy(opts, :crashes_dir, &Corpus.default_crashes_dir/0),
+      hangs_dir: Keyword.get_lazy(opts, :hangs_dir, &Corpus.default_hangs_dir/0),
+      timeout_ms: Keyword.get(opts, :timeout_ms),
       save_corpus?: Keyword.get(opts, :save_corpus, false),
       sync_corpus?: Keyword.get(opts, :sync_corpus, false),
       sync_interval_ms: Keyword.get(opts, :sync_interval_ms, @default_sync_interval_ms),
@@ -553,7 +557,13 @@ defmodule BeamFuzz.Engine do
     Coverage.reset(state.mods)
     if cfg.value_profile?, do: CmpLog.reset_value_profile()
     reds_before = elem(Process.info(self(), :reductions), 1)
-    oracle_result = Oracle.check(state.target, input, check_atoms: cfg.check_atoms?)
+
+    oracle_result =
+      Oracle.check(state.target, input,
+        check_atoms: cfg.check_atoms?,
+        timeout_ms: cfg.timeout_ms
+      )
+
     reds_after = elem(Process.info(self(), :reductions), 1)
 
     case oracle_result do
@@ -654,23 +664,44 @@ defmodule BeamFuzz.Engine do
     if MapSet.member?(state.crash_sigs, sig) do
       %{state | execs: state.execs + 1}
     else
-      minimized =
-        Minimizer.minimize(input, fn cand ->
-          case Oracle.check(state.target, cand, check_atoms: cfg.check_atoms?) do
-            {:fail, _} -> true
-            :ok -> false
-          end
-        end)
+      hang? = match?({:timeout, _}, reason)
 
-      path = Corpus.save_crash(cfg.crashes_dir, state.target_name, minimized)
+      minimized =
+        if hang? and is_integer(cfg.timeout_ms) and cfg.timeout_ms > 250 do
+          input
+        else
+          min_opts = if hang?, do: [max_steps: 16, zero_bytes: false], else: []
+
+          Minimizer.minimize(
+            input,
+            fn cand ->
+              case Oracle.check(state.target, cand,
+                     check_atoms: cfg.check_atoms?,
+                     timeout_ms: cfg.timeout_ms
+                   ) do
+                {:fail, _} -> true
+                :ok -> false
+              end
+            end,
+            min_opts
+          )
+        end
+
+      path =
+        if hang? do
+          Corpus.save_hang(cfg.hangs_dir, state.target_name, minimized)
+        else
+          Corpus.save_crash(cfg.crashes_dir, state.target_name, minimized)
+        end
 
       if cfg.io? do
         preview = binary_part(minimized, 0, min(byte_size(minimized), 128))
         w_prefix = worker_prefix(cfg)
+        label = if hang?, do: "HANG", else: "CRASH"
 
         IO.puts(
           :stderr,
-          "\n#{w_prefix}[CRASH] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
+          "\n#{w_prefix}[#{label}] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
             "        input=#{byte_size(input)}B -> minimized=#{byte_size(minimized)}B\n" <>
             "        saved=#{path}\n" <>
             "        hex=#{Base.encode16(preview, case: :lower)}"
@@ -719,7 +750,10 @@ defmodule BeamFuzz.Engine do
 
       {oracle_res, pairs} =
         CmpLog.with_enabled(cfg.cmplog_max_entries, fn ->
-          Oracle.check(state.target, trace_input, check_atoms: cfg.check_atoms?)
+          Oracle.check(state.target, trace_input,
+            check_atoms: cfg.check_atoms?,
+            timeout_ms: cfg.timeout_ms
+          )
         end)
 
       state =
@@ -801,7 +835,13 @@ defmodule BeamFuzz.Engine do
           true ->
             Coverage.reset(st.mods)
             reds_before = elem(Process.info(self(), :reductions), 1)
-            oracle_res = Oracle.check(st.target, cand, check_atoms: cfg.check_atoms?)
+
+            oracle_res =
+              Oracle.check(st.target, cand,
+                check_atoms: cfg.check_atoms?,
+                timeout_ms: cfg.timeout_ms
+              )
+
             reds_after = elem(Process.info(self(), :reductions), 1)
 
             case oracle_res do
@@ -884,7 +924,10 @@ defmodule BeamFuzz.Engine do
           Coverage.reset(st.mods)
           if cfg.value_profile?, do: CmpLog.reset_value_profile()
 
-          case Oracle.check(st.target, cand, check_atoms: cfg.check_atoms?) do
+          case Oracle.check(st.target, cand,
+                 check_atoms: cfg.check_atoms?,
+                 timeout_ms: cfg.timeout_ms
+               ) do
             :ok ->
               {_, _, lines_hit, cov_buckets, features, feat_hash} =
                 Coverage.update_features_with_hash(
