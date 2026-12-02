@@ -116,6 +116,8 @@ defmodule BeamFuzz.Pool do
     keep_going? = Keyword.get(opts, :keep_going, false)
     check_atoms? = Keyword.get(opts, :check_atoms, true)
     auto_dictionary? = Keyword.get(opts, :auto_dictionary, true)
+    cmplog? = Keyword.get(opts, :cmplog, false)
+    adaptive_ops? = Keyword.get(opts, :adaptive_ops, false)
     require_paths = Keyword.get(opts, :require, [])
     app_start? = Keyword.get(opts, :app_start, false)
     io? = Keyword.get(opts, :io, true)
@@ -173,6 +175,8 @@ defmodule BeamFuzz.Pool do
               keep_going: keep_going?,
               check_atoms: check_atoms?,
               auto_dictionary: auto_dictionary?,
+              cmplog: cmplog?,
+              adaptive_ops: adaptive_ops?,
               io: true
             ]
           }

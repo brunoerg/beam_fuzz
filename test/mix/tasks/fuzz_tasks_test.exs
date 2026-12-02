@@ -32,6 +32,7 @@ defmodule Mix.Tasks.FuzzTasksTest do
     assert fuzz_out =~ "[demo_clean]"
     assert fuzz_out =~ "cov="
     assert fuzz_out =~ "ft="
+    assert fuzz_out =~ "pdict="
     assert fuzz_out =~ "0 failures"
 
     cov_out =
@@ -167,5 +168,35 @@ defmodule Mix.Tasks.FuzzTasksTest do
     assert_raise Mix.Error, ~r/Unknown fuzz target/, fn ->
       Mix.Tasks.Fuzz.run(["does_not_exist_target"])
     end
+  end
+
+  @tag :tmp_dir
+  test "mix fuzz --cmplog accepts the flag and runs cleanly", %{tmp_dir: tmp_dir} do
+    corpus_dir = Path.join(tmp_dir, "corpus")
+    crashes_dir = Path.join(tmp_dir, "crashes")
+
+    out =
+      capture_io(fn ->
+        Mix.Tasks.Fuzz.run([
+          "demo_clean",
+          "--cmplog",
+          "--adaptive-ops",
+          "--time",
+          "0",
+          "--max-runs",
+          "300",
+          "--seed",
+          "3",
+          "--corpus",
+          corpus_dir,
+          "--crashes",
+          crashes_dir,
+          "--status-interval",
+          "0"
+        ])
+      end)
+
+    assert out =~ "[demo_clean]"
+    assert out =~ "0 failures"
   end
 end

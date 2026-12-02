@@ -40,14 +40,38 @@ defmodule BeamFuzz.CoverageTest do
     assert MapSet.size(hit3) > MapSet.size(hit2)
   end
 
-  test "hit_bucket maps counts to AFL-style log2 buckets" do
+  test "hit_bucket maps counts to AFL/libFuzzer 8-bucket classes" do
     assert Coverage.hit_bucket(1) == 1
     assert Coverage.hit_bucket(2) == 2
-    assert Coverage.hit_bucket(4) == 3
-    assert Coverage.hit_bucket(8) == 4
-    assert Coverage.hit_bucket(16) == 5
-    assert Coverage.hit_bucket(64) == 6
-    assert Coverage.hit_bucket(65) == 7
+    assert Coverage.hit_bucket(3) == 3
+    assert Coverage.hit_bucket(4) == 4
+    assert Coverage.hit_bucket(7) == 4
+    assert Coverage.hit_bucket(8) == 5
+    assert Coverage.hit_bucket(15) == 5
+    assert Coverage.hit_bucket(16) == 6
+    assert Coverage.hit_bucket(31) == 6
+    assert Coverage.hit_bucket(32) == 7
+    assert Coverage.hit_bucket(127) == 7
+    assert Coverage.hit_bucket(128) == 8
+    assert Coverage.hit_bucket(1_000) == 8
+    assert Coverage.feature_count(%{{DemoParser, 0} => 0xFF}) == 8
+  end
+
+  test "hit_features returns {mod, probe_idx, bucket} tuples for hit counters" do
+    Coverage.instrument!([DemoParser])
+    Coverage.reset([DemoParser])
+    _ = DemoParser.decode(<<>>)
+    _ = DemoParser.decode(<<>>)
+    _ = DemoParser.decode(<<>>)
+
+    features = Coverage.hit_features([DemoParser])
+    assert features != []
+
+    assert Enum.all?(features, fn {mod, idx, b} ->
+             mod == DemoParser and is_integer(idx) and b in 1..8
+           end)
+
+    assert Enum.any?(features, fn {_mod, _idx, b} -> b == 3 end)
   end
 
   test "update_features tracks distinct {probe, bucket} feature count via bitmasks" do
