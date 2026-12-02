@@ -32,6 +32,7 @@ defmodule Mix.Tasks.Fuzz do
     * `--no-auto-dict` — disable automatic BEAM bytecode literal dictionary extraction
     * `--cmplog` — enable comparison-feedback instrumentation (RedQueen-lite + TORC)
     * `--value-profile` — enable libFuzzer-style comparison-closeness coverage features
+    * `--edge-coverage` — enable AFL++-style `prev XOR cur` branch-transition edge coverage
     * `--adaptive-ops` — enable MOpt-lite adaptive operator weight updates
     * `--no-heterogeneous` — disable AFL++-style heterogeneous multi-core worker roles
     * `--len-control <n>` — libFuzzer-style incremental length ramping factor (`0` = disabled)
@@ -63,6 +64,7 @@ defmodule Mix.Tasks.Fuzz do
     auto_dict: :boolean,
     cmplog: :boolean,
     value_profile: :boolean,
+    edge_coverage: :boolean,
     adaptive_ops: :boolean,
     heterogeneous: :boolean,
     len_control: :integer,
@@ -125,6 +127,7 @@ defmodule Mix.Tasks.Fuzz do
         auto_dictionary: Keyword.get(opts, :auto_dict, true),
         cmplog: Keyword.get(opts, :cmplog, false),
         value_profile: Keyword.get(opts, :value_profile, false),
+        edge_coverage: Keyword.get(opts, :edge_coverage, false),
         adaptive_ops: Keyword.get(opts, :adaptive_ops, false),
         heterogeneous: Keyword.get(opts, :heterogeneous, true),
         len_control: Keyword.get(opts, :len_control, 0),
@@ -171,6 +174,7 @@ defmodule Mix.Tasks.Fuzz do
         auto_dictionary: Keyword.get(opts, :auto_dict, true),
         cmplog: Keyword.get(opts, :cmplog, false),
         value_profile: Keyword.get(opts, :value_profile, false),
+        edge_coverage: Keyword.get(opts, :edge_coverage, false),
         adaptive_ops: Keyword.get(opts, :adaptive_ops, false),
         len_control: Keyword.get(opts, :len_control, 0)
       ]

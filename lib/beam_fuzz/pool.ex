@@ -122,6 +122,7 @@ defmodule BeamFuzz.Pool do
     auto_dictionary? = Keyword.get(opts, :auto_dictionary, true)
     cmplog? = Keyword.get(opts, :cmplog, false)
     value_profile? = Keyword.get(opts, :value_profile, false)
+    edge_coverage? = Keyword.get(opts, :edge_coverage, false)
     adaptive_ops? = Keyword.get(opts, :adaptive_ops, false)
     heterogeneous? = Keyword.get(opts, :heterogeneous, true)
     len_control = Keyword.get(opts, :len_control, 0)
@@ -203,6 +204,7 @@ defmodule BeamFuzz.Pool do
               auto_dictionary: auto_dictionary?,
               cmplog: cmplog?,
               value_profile: value_profile?,
+              edge_coverage: edge_coverage?,
               adaptive_ops: adaptive_ops?,
               len_control: len_control,
               io: true

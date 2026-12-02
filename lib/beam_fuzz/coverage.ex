@@ -10,9 +10,11 @@ defmodule BeamFuzz.Coverage do
 
   import Bitwise
 
-  alias BeamFuzz.CmpLog.Transform
+  alias BeamFuzz.CmpLog.Transform, as: CmpLogTransform
+  alias BeamFuzz.EdgeCoverage.Transform, as: EdgeTransform
 
   @cmplog_mods_key {__MODULE__, :cmplog_mods}
+  @edge_mods_key {__MODULE__, :edge_mods}
 
   @type line_key :: {module(), non_neg_integer()}
   @type bucket :: 1..8
@@ -46,10 +48,16 @@ defmodule BeamFuzz.Coverage do
     MapSet.member?(cmplog_mods(), mod)
   end
 
+  @doc "Returns `true` if `mod` is currently loaded with edge-transition instrumentation."
+  @spec edge_instrumented?(module()) :: boolean()
+  def edge_instrumented?(mod) when is_atom(mod) do
+    MapSet.member?(edge_mods(), mod)
+  end
+
   @doc """
   Instruments `modules` in memory with `:line_coverage` under `:line_counters`
-  mode. Already-instrumented modules matching the requested `:cmplog` setting
-  are left untouched unless `force: true` is passed.
+  mode. Already-instrumented modules matching the requested `:cmplog` and
+  `:edge_coverage` settings are left untouched unless `force: true` is passed.
 
   ## Options
 
@@ -58,23 +66,27 @@ defmodule BeamFuzz.Coverage do
       (default `false`).
     * `:value_profile` — enable `BeamFuzz.CmpLog.Transform` for value-profile
       comparison progress features (default `false`).
+    * `:edge_coverage` — also apply `BeamFuzz.EdgeCoverage.Transform` for
+      `prev XOR cur` branch-transition coverage (default `false`).
   """
   @spec instrument([module()], keyword()) :: :ok | {:error, term()}
   def instrument(modules, opts \\ []) when is_list(modules) do
     force? = Keyword.get(opts, :force, false)
     cmplog? = Keyword.get(opts, :cmplog, false) or Keyword.get(opts, :value_profile, false)
+    edge? = Keyword.get(opts, :edge_coverage, false)
 
     if supported?() do
       _ = :code.set_coverage_mode(:line_counters)
 
       Enum.reduce_while(Enum.uniq(modules), :ok, fn mod, :ok ->
         already_matches? =
-          not force? and instrumented?(mod) and cmplog_instrumented?(mod) == cmplog?
+          not force? and instrumented?(mod) and cmplog_instrumented?(mod) == cmplog? and
+            edge_instrumented?(mod) == edge?
 
         if already_matches? do
           {:cont, :ok}
         else
-          case instrument_module(mod, cmplog?) do
+          case instrument_module(mod, cmplog?, edge?) do
             :ok -> {:cont, :ok}
             {:error, reason} -> {:halt, {:error, reason}}
           end
@@ -338,13 +350,14 @@ defmodule BeamFuzz.Coverage do
   def hit_bucket(c) when c <= 127, do: 7
   def hit_bucket(_), do: 8
 
-  defp instrument_module(mod, cmplog?) do
+  defp instrument_module(mod, cmplog?, edge?) do
     with {:module, ^mod} <- Code.ensure_loaded(mod),
          {^mod, bin, file} <- :code.get_object_code(mod),
          {:ok, {^mod, [{:debug_info, {:debug_info_v1, backend, data}}]}} <-
            :beam_lib.chunks(bin, [:debug_info]),
          {:ok, forms} <- backend.debug_info(:erlang_v1, mod, data, []),
-         forms = if(cmplog?, do: Transform.transform_forms(forms), else: forms),
+         forms = if(cmplog?, do: CmpLogTransform.transform_forms(forms), else: forms),
+         forms = if(edge?, do: EdgeTransform.transform_forms(forms), else: forms),
          compile_opts = compile_options_for(mod),
          {:ok, ^mod, cov_bin} <- :compile.forms(forms, compile_opts) do
       :code.purge(mod)
@@ -353,6 +366,7 @@ defmodule BeamFuzz.Coverage do
       case :code.load_binary(mod, file, cov_bin) do
         {:module, ^mod} ->
           update_cmplog_mod(mod, cmplog?)
+          update_edge_mod(mod, edge?)
           :ok
 
         {:error, reason} ->
@@ -377,6 +391,10 @@ defmodule BeamFuzz.Coverage do
     :persistent_term.get(@cmplog_mods_key, MapSet.new())
   end
 
+  defp edge_mods do
+    :persistent_term.get(@edge_mods_key, MapSet.new())
+  end
+
   defp update_cmplog_mod(mod, true) do
     :persistent_term.put(@cmplog_mods_key, MapSet.put(cmplog_mods(), mod))
   end
@@ -386,6 +404,18 @@ defmodule BeamFuzz.Coverage do
 
     if MapSet.member?(mods, mod) do
       :persistent_term.put(@cmplog_mods_key, MapSet.delete(mods, mod))
+    end
+  end
+
+  defp update_edge_mod(mod, true) do
+    :persistent_term.put(@edge_mods_key, MapSet.put(edge_mods(), mod))
+  end
+
+  defp update_edge_mod(mod, false) do
+    mods = edge_mods()
+
+    if MapSet.member?(mods, mod) do
+      :persistent_term.put(@edge_mods_key, MapSet.delete(mods, mod))
     end
   end
 
