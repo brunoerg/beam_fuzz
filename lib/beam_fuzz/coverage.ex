@@ -187,6 +187,78 @@ defmodule BeamFuzz.Coverage do
     end)
   end
 
+  @doc """
+  Same as `update_features/4`, also computing a zero-allocation deterministic
+  FNV-1a hash of the execution's `{module, probe_idx, bucket}` feature set.
+
+  Returns `{new_line?, new_feature?, lines_hit, cov_buckets, feature_count, feat_hash}`.
+  """
+  @spec update_features_with_hash(
+          [module()],
+          MapSet.t(line_key()),
+          %{optional(line_key()) => bucket_mask()},
+          non_neg_integer()
+        ) ::
+          {boolean(), boolean(), MapSet.t(line_key()), %{optional(line_key()) => bucket_mask()},
+           non_neg_integer(), non_neg_integer()}
+  def update_features_with_hash(modules, lines_hit, cov_buckets, ft_count) do
+    {nl, nf, lh, cb, ft, hash, _mod_idx} =
+      Enum.reduce(
+        modules,
+        {false, false, lines_hit, cov_buckets, ft_count, 0x811C9DC5, 0},
+        fn mod, {nl, nf, lh, cb, ft, hash, mod_idx} ->
+          {nl2, nf2, lh2, cb2, ft2, hash2} =
+            update_entries_hashed(
+              :code.get_coverage(:line, mod),
+              mod,
+              mod_idx,
+              0,
+              {nl, nf, lh, cb, ft, hash}
+            )
+
+          {nl2, nf2, lh2, cb2, ft2, hash2, mod_idx + 1}
+        end
+      )
+
+    {nl, nf, lh, cb, ft, hash}
+  end
+
+  defp update_entries_hashed([], _mod, _mod_idx, _idx, acc), do: acc
+
+  defp update_entries_hashed([{_line, 0} | rest], mod, mod_idx, idx, acc) do
+    update_entries_hashed(rest, mod, mod_idx, idx + 1, acc)
+  end
+
+  defp update_entries_hashed(
+         [{line, count} | rest],
+         mod,
+         mod_idx,
+         idx,
+         {nl, nf, lh, cb, ft, hash}
+       ) do
+    probe_key = {mod, idx}
+    bucket = hit_bucket(count)
+    bit = 1 <<< (bucket - 1)
+    prev = Map.get(cb, probe_key, 0)
+    token = (mod_idx <<< 20) + (idx <<< 4) + bucket
+    # 32-bit FNV-1a stays strictly within BEAM 60-bit smallints (zero bignum allocation).
+    hash2 = band(bxor(hash, token) * 0x01000193, 0xFFFFFFFF)
+
+    next_acc =
+      cond do
+        prev == 0 ->
+          {true, true, MapSet.put(lh, {mod, line}), Map.put(cb, probe_key, bit), ft + 1, hash2}
+
+        (prev &&& bit) == 0 ->
+          {nl, true, lh, Map.put(cb, probe_key, prev ||| bit), ft + 1, hash2}
+
+        true ->
+          {nl, nf, lh, cb, ft, hash2}
+      end
+
+    update_entries_hashed(rest, mod, mod_idx, idx + 1, next_acc)
+  end
+
   @doc "Counts total distinct `{probe, bucket}` features recorded in `cov_buckets`."
   @spec feature_count(%{optional(line_key()) => bucket_mask()}) :: non_neg_integer()
   def feature_count(cov_buckets) when is_map(cov_buckets) do

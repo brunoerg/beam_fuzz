@@ -233,4 +233,36 @@ defmodule BeamFuzz.SchedulerTest do
 
     assert Scheduler.size(sched) <= 12
   end
+
+  test "replace/4 preserves id and stats, updates total_bytes/hashes, and drops hash collisions" do
+    sched = Scheduler.new(16)
+    {:added, sched} = Scheduler.add(sched, <<"1234567890">>, [{Mod, 1, 1}], true, exec: 10)
+    {:added, sched} = Scheduler.add(sched, <<"short">>, [{Mod, 2, 1}], true, exec: 20)
+
+    [e0, e1] = Scheduler.entries(sched)
+    sched = Scheduler.record(sched, e0.id, :new_coverage)
+    sched = Scheduler.record(sched, e0.id, :nothing)
+
+    assert Scheduler.needs_trim?(sched, e0.id)
+
+    # Replace e0 with smaller unique binary
+    assert {:replaced, sched} = Scheduler.replace(sched, e0.id, <<"123">>, trimmed?: true)
+    refute Scheduler.needs_trim?(sched, e0.id)
+    assert Scheduler.size(sched) == 2
+    assert Scheduler.total_bytes(sched) == 3 + 5
+    assert Scheduler.member?(sched, :crypto.hash(:sha256, <<"123">>))
+    refute Scheduler.member?(sched, :crypto.hash(:sha256, <<"1234567890">>))
+
+    [e0_after, _] = Scheduler.entries(sched)
+    assert e0_after.id == e0.id
+    assert e0_after.picks == 2
+    assert e0_after.finds == 1
+
+    # Replacing e0 with e1's binary collides -> drops e0 as duplicate
+    assert {:dropped_duplicate, sched} = Scheduler.replace(sched, e0.id, <<"short">>)
+    assert Scheduler.size(sched) == 1
+    assert Scheduler.total_bytes(sched) == 5
+    assert [%{id: id}] = Scheduler.entries(sched)
+    assert id == e1.id
+  end
 end

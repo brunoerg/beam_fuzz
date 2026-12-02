@@ -34,7 +34,9 @@ defmodule BeamFuzz.Scheduler do
           hash: binary(),
           size: non_neg_integer(),
           features: [feature_key()],
+          feature_hash: non_neg_integer() | nil,
           new_cov?: boolean(),
+          trimmed?: boolean(),
           picks: non_neg_integer(),
           finds: non_neg_integer(),
           added_at_exec: non_neg_integer(),
@@ -53,6 +55,7 @@ defmodule BeamFuzz.Scheduler do
             id_tuple: {},
             schedule_tuple: {},
             feature_freq: %{},
+            feature_hash_index: %{},
             favored_ids: MapSet.new(),
             hashes: MapSet.new(),
             next_id: 0,
@@ -71,6 +74,7 @@ defmodule BeamFuzz.Scheduler do
           id_tuple: tuple(),
           schedule_tuple: tuple(),
           feature_freq: %{optional(feature_key()) => pos_integer()},
+          feature_hash_index: %{optional(non_neg_integer()) => {entry_id(), non_neg_integer()}},
           favored_ids: MapSet.t(entry_id()),
           hashes: MapSet.t(binary()),
           next_id: non_neg_integer(),
@@ -167,6 +171,8 @@ defmodule BeamFuzz.Scheduler do
       {:duplicate, sched}
     else
       exec = Keyword.get(opts, :exec, sched.current_exec)
+      feature_hash = Keyword.get(opts, :feature_hash)
+      trimmed? = Keyword.get(opts, :trimmed?, not new_cov?)
       current_exec = max(sched.current_exec, exec)
       features = raw_features |> normalize_features() |> Enum.uniq()
       id = sched.next_id
@@ -177,7 +183,9 @@ defmodule BeamFuzz.Scheduler do
         hash: h,
         size: byte_size(bin),
         features: features,
+        feature_hash: feature_hash,
         new_cov?: new_cov?,
+        trimmed?: trimmed?,
         picks: 0,
         finds: 0,
         added_at_exec: exec,
@@ -356,6 +364,158 @@ defmodule BeamFuzz.Scheduler do
     min(max(weight, 1), 64)
   end
 
+  @doc "Returns `true` if entry `id` has not yet been trimmed and is eligible for trimming."
+  @spec needs_trim?(t(), entry_id()) :: boolean()
+  def needs_trim?(%__MODULE__{entries: entries}, id) do
+    case Map.fetch(entries, id) do
+      {:ok, %{trimmed?: false, size: size}} when size > 1 -> true
+      _ -> false
+    end
+  end
+
+  @doc "Marks entry `id` as trimmed without changing its binary."
+  @spec mark_trimmed(t(), entry_id()) :: t()
+  def mark_trimmed(%__MODULE__{entries: entries} = sched, id) do
+    case Map.fetch(entries, id) do
+      {:ok, entry} ->
+        %{sched | entries: Map.put(entries, id, %{entry | trimmed?: true})}
+
+      :error ->
+        sched
+    end
+  end
+
+  @doc """
+  Returns the features for which entry `id` is the sole holder or the best
+  (smallest, lowest-id) holder. Falls back to `entry.features` if none are unique.
+  """
+  @spec unique_features(t(), entry_id()) :: [feature_key()]
+  def unique_features(%__MODULE__{entries: entries, feature_freq: freq}, id) do
+    case Map.fetch(entries, id) do
+      :error ->
+        []
+
+      {:ok, entry} ->
+        ordered = entries |> Map.values() |> Enum.sort_by(& &1.id)
+        best_map = compute_best_by_feature(ordered)
+
+        unique =
+          Enum.filter(entry.features, fn ft ->
+            Map.get(freq, ft, 0) <= 1 or
+              match?({:ok, {_, ^id}}, Map.fetch(best_map, ft))
+          end)
+
+        if unique == [], do: entry.features, else: unique
+    end
+  end
+
+  @doc """
+  Checks whether an existing corpus entry has matching `feature_hash` and is
+  strictly larger than `candidate_size`. Returns `{:ok, entry_id}` or `:none`.
+  """
+  @spec find_reducible(t(), non_neg_integer(), non_neg_integer()) :: {:ok, entry_id()} | :none
+  def find_reducible(%__MODULE__{feature_hash_index: index}, feature_hash, candidate_size) do
+    case Map.fetch(index, feature_hash) do
+      {:ok, {id, existing_size}} when candidate_size < existing_size -> {:ok, id}
+      _ -> :none
+    end
+  end
+
+  @doc """
+  Replaces the binary, size, and hash of entry `id`, preserving its `id` and
+  pick/find stats.
+
+  If `new_bin` hashes to an already-present corpus entry (other than `id`),
+  entry `id` is dropped as a duplicate.
+
+  ## Options
+
+    * `:features` — updated feature list for `new_bin` (defaults to keeping existing).
+    * `:feature_hash` — updated feature-set hash (defaults to keeping existing).
+    * `:trimmed?` — mark entry trimmed (default `true`).
+
+  Returns `{:replaced | :unchanged | :dropped_duplicate | :missing, scheduler}`.
+  """
+  @spec replace(t(), entry_id(), binary(), keyword()) ::
+          {:replaced | :unchanged | :dropped_duplicate | :missing, t()}
+  def replace(%__MODULE__{} = sched, id, new_bin, opts \\ [])
+      when is_binary(new_bin) and is_list(opts) do
+    case Map.fetch(sched.entries, id) do
+      :error ->
+        {:missing, sched}
+
+      {:ok, entry} ->
+        new_hash = :crypto.hash(:sha256, new_bin)
+        trimmed? = Keyword.get(opts, :trimmed?, true)
+
+        cond do
+          new_hash == entry.hash ->
+            entry2 = %{entry | trimmed?: trimmed?}
+            {:unchanged, %{sched | entries: Map.put(sched.entries, id, entry2)}}
+
+          MapSet.member?(sched.hashes, new_hash) ->
+            # Duplicate of another entry already in the corpus -> drop id.
+            sched2 = %{
+              sched
+              | entries: Map.delete(sched.entries, id),
+                picks: Map.delete(sched.picks, id),
+                finds: Map.delete(sched.finds, id),
+                count: sched.count - 1,
+                total_bytes: sched.total_bytes - entry.size,
+                feature_freq: remove_features(sched.feature_freq, entry.features),
+                hashes: MapSet.delete(sched.hashes, entry.hash),
+                picks_since_rebuild: 0
+            }
+
+            {:dropped_duplicate, rebuild(sched2)}
+
+          true ->
+            new_size = byte_size(new_bin)
+
+            {new_features, feature_freq} =
+              case Keyword.fetch(opts, :features) do
+                {:ok, raw_fts} ->
+                  fts = raw_fts |> normalize_features() |> Enum.uniq()
+
+                  freq2 =
+                    sched.feature_freq
+                    |> remove_features(entry.features)
+                    |> add_features(fts)
+
+                  {fts, freq2}
+
+                :error ->
+                  {entry.features, sched.feature_freq}
+              end
+
+            new_feat_hash = Keyword.get(opts, :feature_hash, entry.feature_hash)
+
+            entry2 = %{
+              entry
+              | bin: new_bin,
+                hash: new_hash,
+                size: new_size,
+                features: new_features,
+                feature_hash: new_feat_hash,
+                trimmed?: trimmed?
+            }
+
+            hashes = sched.hashes |> MapSet.delete(entry.hash) |> MapSet.put(new_hash)
+
+            sched2 = %{
+              sched
+              | entries: Map.put(sched.entries, id, entry2),
+                total_bytes: sched.total_bytes - entry.size + new_size,
+                feature_freq: feature_freq,
+                hashes: hashes,
+                picks_since_rebuild: 0
+            }
+
+            {:replaced, rebuild(sched2)}
+        end
+    end
+  end
+
   @doc "Recomputes favored entries and rebuilds the O(1) schedule tuples."
   @spec rebuild(t()) :: t()
   def rebuild(
@@ -368,6 +528,7 @@ defmodule BeamFuzz.Scheduler do
       |> Enum.sort_by(& &1.id)
 
     favored_ids = compute_favored_ids(ordered)
+    feature_hash_index = compute_feature_hash_index(ordered)
 
     {updated_entries, bins_rev, ids_rev, slots_rev, _idx} =
       Enum.reduce(ordered, {entries, [], [], [], 0}, fn entry, {emap, bins, ids, slots, idx} ->
@@ -387,6 +548,7 @@ defmodule BeamFuzz.Scheduler do
       sched
       | entries: updated_entries,
         favored_ids: favored_ids,
+        feature_hash_index: feature_hash_index,
         corpus_tuple: bins_rev |> Enum.reverse() |> List.to_tuple(),
         id_tuple: ids_rev |> Enum.reverse() |> List.to_tuple(),
         schedule_tuple: slots_rev |> Enum.reverse() |> List.to_tuple()
@@ -395,23 +557,43 @@ defmodule BeamFuzz.Scheduler do
 
   # Single O(total features) pass: for each feature, pick smallest size, ties to lowest id.
   defp compute_favored_ids(ordered_entries) do
-    best_by_feature =
-      Enum.reduce(ordered_entries, %{}, fn entry, acc ->
-        key = {entry.size, entry.id}
-
-        Enum.reduce(entry.features, acc, fn ft, m ->
-          case Map.fetch(m, ft) do
-            {:ok, {best_key, _best_id}} when best_key <= key -> m
-            _ -> Map.put(m, ft, {key, entry.id})
-          end
-        end)
-      end)
+    best_by_feature = compute_best_by_feature(ordered_entries)
 
     :maps.fold(
       fn _ft, {_key, id}, set -> MapSet.put(set, id) end,
       MapSet.new(),
       best_by_feature
     )
+  end
+
+  defp compute_best_by_feature(ordered_entries) do
+    Enum.reduce(ordered_entries, %{}, fn entry, acc ->
+      key = {entry.size, entry.id}
+
+      Enum.reduce(entry.features, acc, fn ft, m ->
+        case Map.fetch(m, ft) do
+          {:ok, {best_key, _best_id}} when best_key <= key -> m
+          _ -> Map.put(m, ft, {key, entry.id})
+        end
+      end)
+    end)
+  end
+
+  # Maps feature_hash => {largest_replaceable_id, size} among fuzz-discovered entries.
+  defp compute_feature_hash_index(ordered_entries) do
+    Enum.reduce(ordered_entries, %{}, fn
+      %{feature_hash: nil}, acc ->
+        acc
+
+      %{new_cov?: false}, acc ->
+        acc
+
+      %{feature_hash: fh, id: id, size: size}, acc ->
+        case Map.fetch(acc, fh) do
+          {:ok, {_prev_id, prev_size}} when prev_size >= size -> acc
+          _ -> Map.put(acc, fh, {id, size})
+        end
+    end)
   end
 
   # Evicts the lowest-priority entry when at max_corpus.

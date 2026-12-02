@@ -24,6 +24,7 @@ defmodule BeamFuzz.Engine do
   @default_sync_interval_ms 2_000
   @default_mutate_depth 5
   @default_max_persistent_dict 64
+  @default_trim_max_steps 256
 
   @doc """
   Runs a fuzzing campaign across `targets` (a list of `BeamFuzz.Target` modules).
@@ -49,6 +50,11 @@ defmodule BeamFuzz.Engine do
       (libFuzzer `MutateDepth` style; default `true`).
     * `:mutate_depth` — max steps per mutation chain when `:exec_each_step` is
       enabled (default `5`).
+    * `:trim_corpus` — delta-trim newly discovered corpus entries on first pick
+      while preserving their unique features (default `true`).
+    * `:trim_max_steps` — maximum executions per corpus trim pass (default `256`).
+    * `:reduce_inputs` — replace existing fuzz-discovered corpus entries when a
+      strictly smaller input hits the exact same feature set (default `true`).
     * `:worker_id` — optional worker identifier (used by `BeamFuzz.Pool` to prefix logs).
     * `:io` — print banner, status lines, and summary (default `true`).
 
@@ -81,6 +87,9 @@ defmodule BeamFuzz.Engine do
       exec_each_step?: Keyword.get(opts, :exec_each_step, true),
       mutate_depth: Keyword.get(opts, :mutate_depth, @default_mutate_depth),
       max_persistent_dict: Keyword.get(opts, :max_persistent_dict, @default_max_persistent_dict),
+      trim_corpus?: Keyword.get(opts, :trim_corpus, true),
+      trim_max_steps: Keyword.get(opts, :trim_max_steps, @default_trim_max_steps),
+      reduce_inputs?: Keyword.get(opts, :reduce_inputs, true),
       worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
@@ -220,7 +229,7 @@ defmodule BeamFuzz.Engine do
 
     # Guarantee at least one entry in scheduler even if all seeds crashed.
     if Scheduler.size(state.scheduler) == 0 do
-      add_to_corpus(state, <<>>, [], false, false, true, cfg)
+      add_to_corpus(state, <<>>, [], nil, false, false, true, cfg)
     else
       state
     end
@@ -302,28 +311,39 @@ defmodule BeamFuzz.Engine do
       true ->
         {parent_id, base, rng} = Scheduler.pick_entry(state.scheduler, rng)
 
-        {state, rng} =
-          if cfg.exec_each_step? do
-            {depth, rng} = Mutator.rand_range(rng, 1, cfg.mutate_depth)
-            exec_step_chain(depth, base, parent_id, [], state, rng, cfg)
+        {state, base} =
+          if cfg.trim_corpus? and Scheduler.needs_trim?(state.scheduler, parent_id) do
+            trim_entry(state, parent_id, base, cfg)
           else
-            {cand, rng} =
-              Mutator.mutate(base, rng,
-                corpus: state.scheduler.corpus_tuple,
-                dictionary: state.manual_dict_tuple,
-                auto_dictionary: state.auto_dict_tuple,
-                persistent_dictionary: state.persistent_dict_tuple,
-                max_bytes: state.max_input_bytes,
-                repair: state.repair,
-                repair_rate: state.repair_rate
-              )
-
-            {state, _admitted?} = eval_input(state, cand, false, parent_id, cfg)
-            state = maybe_periodic_tasks(state, cfg)
-            {state, rng}
+            {state, base}
           end
 
-        fuzz_loop(state, rng, deadline, cfg)
+        if stop_for_crash?(state, cfg) or (cfg.max_runs > 0 and state.execs >= cfg.max_runs) do
+          {state, rng}
+        else
+          {state, rng} =
+            if cfg.exec_each_step? do
+              {depth, rng} = Mutator.rand_range(rng, 1, cfg.mutate_depth)
+              exec_step_chain(depth, base, parent_id, [], state, rng, cfg)
+            else
+              {cand, rng} =
+                Mutator.mutate(base, rng,
+                  corpus: state.scheduler.corpus_tuple,
+                  dictionary: state.manual_dict_tuple,
+                  auto_dictionary: state.auto_dict_tuple,
+                  persistent_dictionary: state.persistent_dict_tuple,
+                  max_bytes: state.max_input_bytes,
+                  repair: state.repair,
+                  repair_rate: state.repair_rate
+                )
+
+              {state, _admitted?} = eval_input(state, cand, false, parent_id, cfg)
+              state = maybe_periodic_tasks(state, cfg)
+              {state, rng}
+            end
+
+          fuzz_loop(state, rng, deadline, cfg)
+        end
     end
   end
 
@@ -375,8 +395,25 @@ defmodule BeamFuzz.Engine do
 
     case Oracle.check(state.target, input, check_atoms: cfg.check_atoms?) do
       :ok ->
-        {new_line?, new_ft?, lines_hit, cov_buckets, features} =
-          Coverage.update_features(state.mods, state.lines_hit, state.cov_buckets, state.features)
+        {new_line?, new_ft?, lines_hit, cov_buckets, features, feat_hash} =
+          if cfg.reduce_inputs? do
+            Coverage.update_features_with_hash(
+              state.mods,
+              state.lines_hit,
+              state.cov_buckets,
+              state.features
+            )
+          else
+            {nl, nf, lh, cb, ft} =
+              Coverage.update_features(
+                state.mods,
+                state.lines_hit,
+                state.cov_buckets,
+                state.features
+              )
+
+            {nl, nf, lh, cb, ft, nil}
+          end
 
         if new_line? or new_ft? or seed? do
           scheduler =
@@ -394,7 +431,10 @@ defmodule BeamFuzz.Engine do
           }
 
           hit_features = Coverage.hit_features(state.mods)
-          state = add_to_corpus(state, input, hit_features, new_line?, new_ft?, seed?, cfg)
+
+          state =
+            add_to_corpus(state, input, hit_features, feat_hash, new_line?, new_ft?, seed?, cfg)
+
           {state, (new_line? or new_ft?) and not seed?}
         else
           scheduler =
@@ -402,57 +442,207 @@ defmodule BeamFuzz.Engine do
               do: Scheduler.record(state.scheduler, parent_id, :nothing),
               else: state.scheduler
 
-          {%{state | execs: state.execs + 1, scheduler: scheduler}, false}
+          state = %{state | execs: state.execs + 1, scheduler: scheduler}
+
+          state =
+            if cfg.reduce_inputs? and feat_hash != nil do
+              maybe_reduce_existing(state, input, feat_hash, cfg)
+            else
+              state
+            end
+
+          {state, false}
         end
 
       {:fail, reason} ->
         state = record_parent(state, parent_id, :nothing)
-        sig = crash_signature(reason)
+        {record_crash(state, input, reason, cfg), false}
+    end
+  end
 
-        if MapSet.member?(state.crash_sigs, sig) do
-          {%{state | execs: state.execs + 1}, false}
-        else
-          minimized =
-            Minimizer.minimize(input, fn cand ->
-              case Oracle.check(state.target, cand, check_atoms: cfg.check_atoms?) do
-                {:fail, _} -> true
-                :ok -> false
-              end
-            end)
+  defp record_crash(state, input, reason, cfg) do
+    sig = crash_signature(reason)
 
-          path = Corpus.save_crash(cfg.crashes_dir, state.target_name, minimized)
-
-          if cfg.io? do
-            preview = binary_part(minimized, 0, min(byte_size(minimized), 128))
-            w_prefix = worker_prefix(cfg)
-
-            IO.puts(
-              :stderr,
-              "\n#{w_prefix}[CRASH] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
-                "        input=#{byte_size(input)}B -> minimized=#{byte_size(minimized)}B\n" <>
-                "        saved=#{path}\n" <>
-                "        hex=#{Base.encode16(preview, case: :lower)}"
-            )
+    if MapSet.member?(state.crash_sigs, sig) do
+      %{state | execs: state.execs + 1}
+    else
+      minimized =
+        Minimizer.minimize(input, fn cand ->
+          case Oracle.check(state.target, cand, check_atoms: cfg.check_atoms?) do
+            {:fail, _} -> true
+            :ok -> false
           end
+        end)
 
-          crash = %{
-            target: state.target,
-            target_name: state.target_name,
-            path: path,
-            reason: reason,
-            input: minimized,
-            original_size: byte_size(input),
-            minimized_size: byte_size(minimized),
-            execs_at_crash: state.execs + 1
-          }
+      path = Corpus.save_crash(cfg.crashes_dir, state.target_name, minimized)
 
-          {%{
-             state
-             | execs: state.execs + 1,
-               crashes: [crash | state.crashes],
-               crash_sigs: MapSet.put(state.crash_sigs, sig)
-           }, false}
+      if cfg.io? do
+        preview = binary_part(minimized, 0, min(byte_size(minimized), 128))
+        w_prefix = worker_prefix(cfg)
+
+        IO.puts(
+          :stderr,
+          "\n#{w_prefix}[CRASH] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
+            "        input=#{byte_size(input)}B -> minimized=#{byte_size(minimized)}B\n" <>
+            "        saved=#{path}\n" <>
+            "        hex=#{Base.encode16(preview, case: :lower)}"
+        )
+      end
+
+      crash = %{
+        target: state.target,
+        target_name: state.target_name,
+        path: path,
+        reason: reason,
+        input: minimized,
+        original_size: byte_size(input),
+        minimized_size: byte_size(minimized),
+        execs_at_crash: state.execs + 1
+      }
+
+      %{
+        state
+        | execs: state.execs + 1,
+          crashes: [crash | state.crashes],
+          crash_sigs: MapSet.put(state.crash_sigs, sig)
+      }
+    end
+  end
+
+  defp trim_entry(state, entry_id, orig_bin, cfg) do
+    required = Scheduler.unique_features(state.scheduler, entry_id)
+
+    if required == [] do
+      {%{state | scheduler: Scheduler.mark_trimmed(state.scheduler, entry_id)}, orig_bin}
+    else
+      required_set = MapSet.new(required)
+
+      step_fun = fn cand, {st, best_fts, best_hash} ->
+        if stop_for_crash?(st, cfg) or (cfg.max_runs > 0 and st.execs >= cfg.max_runs) do
+          {:halt, {st, best_fts, best_hash}}
+        else
+          Coverage.reset(st.mods)
+
+          case Oracle.check(st.target, cand, check_atoms: cfg.check_atoms?) do
+            :ok ->
+              {_, _, lines_hit, cov_buckets, features, feat_hash} =
+                Coverage.update_features_with_hash(
+                  st.mods,
+                  st.lines_hit,
+                  st.cov_buckets,
+                  st.features
+                )
+
+              st = %{
+                st
+                | execs: st.execs + 1,
+                  lines_hit: lines_hit,
+                  cov_buckets: cov_buckets,
+                  features: features
+              }
+
+              cand_fts = Coverage.hit_features(st.mods)
+
+              if MapSet.subset?(required_set, MapSet.new(cand_fts)) do
+                {true, {st, cand_fts, feat_hash}}
+              else
+                {false, {st, best_fts, best_hash}}
+              end
+
+            {:fail, reason} ->
+              st = record_crash(st, cand, reason, cfg)
+
+              if stop_for_crash?(st, cfg) do
+                {:halt, {st, best_fts, best_hash}}
+              else
+                {false, {st, best_fts, best_hash}}
+              end
+          end
         end
+      end
+
+      {trimmed_bin, {state, best_fts, best_hash}} =
+        Minimizer.minimize_stateful(
+          orig_bin,
+          {state, nil, nil},
+          step_fun,
+          zero_bytes: false,
+          max_steps: cfg.trim_max_steps
+        )
+
+      if trimmed_bin == orig_bin do
+        {%{state | scheduler: Scheduler.mark_trimmed(state.scheduler, entry_id)}, orig_bin}
+      else
+        replace_opts =
+          [trimmed?: true]
+          |> then(fn o ->
+            if best_fts != nil, do: Keyword.put(o, :features, best_fts), else: o
+          end)
+          |> then(fn o ->
+            if best_hash != nil, do: Keyword.put(o, :feature_hash, best_hash), else: o
+          end)
+
+        state = replace_and_maybe_persist(state, entry_id, trimmed_bin, replace_opts, cfg)
+        {state, trimmed_bin}
+      end
+    end
+  end
+
+  defp maybe_reduce_existing(state, input, feat_hash, cfg) do
+    case Scheduler.find_reducible(state.scheduler, feat_hash, byte_size(input)) do
+      :none ->
+        state
+
+      {:ok, target_id} ->
+        case Map.fetch(state.scheduler.entries, target_id) do
+          {:ok, existing} ->
+            cand_fts = Coverage.hit_features(state.mods)
+
+            if MapSet.equal?(MapSet.new(cand_fts), MapSet.new(existing.features)) do
+              replace_and_maybe_persist(
+                state,
+                target_id,
+                input,
+                [features: cand_fts, feature_hash: feat_hash, trimmed?: existing.trimmed?],
+                cfg
+              )
+            else
+              state
+            end
+
+          :error ->
+            state
+        end
+    end
+  end
+
+  defp replace_and_maybe_persist(state, entry_id, new_bin, replace_opts, cfg) do
+    case Scheduler.replace(state.scheduler, entry_id, new_bin, replace_opts) do
+      {:replaced, scheduler} ->
+        state = %{state | scheduler: scheduler}
+        maybe_save_corpus_file(state, new_bin, cfg)
+
+      {_, scheduler} ->
+        %{state | scheduler: scheduler}
+    end
+  end
+
+  defp maybe_save_corpus_file(state, bin, cfg) do
+    if cfg.save_corpus? and byte_size(bin) <= cfg.max_saved_bytes do
+      {:ok, path} = Corpus.save_one(cfg.corpus_dir, state.target_name, bin)
+      base = Path.basename(path)
+
+      if MapSet.member?(state.synced_files, base) do
+        state
+      else
+        %{
+          state
+          | saved_count: state.saved_count + 1,
+            synced_files: MapSet.put(state.synced_files, base)
+        }
+      end
+    else
+      state
     end
   end
 
@@ -511,29 +701,25 @@ defmodule BeamFuzz.Engine do
     %{state | scheduler: Scheduler.record(state.scheduler, parent_id, outcome)}
   end
 
-  defp add_to_corpus(state, input, hit_features, new_line?, new_ft?, seed?, cfg) do
+  defp add_to_corpus(state, input, hit_features, feat_hash, new_line?, new_ft?, seed?, cfg) do
     new_cov? = (new_line? or new_ft?) and not seed?
 
-    case Scheduler.add(state.scheduler, input, hit_features, new_cov?, exec: state.execs) do
+    case Scheduler.add(state.scheduler, input, hit_features, new_cov?,
+           exec: state.execs,
+           feature_hash: feat_hash,
+           trimmed?: seed?
+         ) do
       {:duplicate, _sched} ->
         state
 
       {:added, scheduler} ->
-        {saved_count, synced_files} =
-          if cfg.save_corpus? and (new_line? or new_ft?) and not seed? and
-               byte_size(input) <= cfg.max_saved_bytes do
-            {:ok, path} = Corpus.save_one(cfg.corpus_dir, state.target_name, input)
-            {state.saved_count + 1, MapSet.put(state.synced_files, Path.basename(path))}
-          else
-            {state.saved_count, state.synced_files}
-          end
+        state = %{state | scheduler: scheduler}
 
-        %{
+        if new_cov? do
+          maybe_save_corpus_file(state, input, cfg)
+        else
           state
-          | scheduler: scheduler,
-            synced_files: synced_files,
-            saved_count: saved_count
-        }
+        end
     end
   end
 

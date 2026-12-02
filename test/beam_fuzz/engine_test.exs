@@ -92,4 +92,36 @@ defmodule BeamFuzz.EngineTest do
       assert elem(r1, 0) == 400
     end
   end
+
+  @tag :tmp_dir
+  test "corpus trimming reduces bloated corpus bytes on CleanTarget", %{tmp_dir: tmp_dir} do
+    {:ok, [with_trim]} =
+      Engine.run([CleanTarget],
+        max_runs: 5_000,
+        time_ms: 0,
+        seed: 7,
+        trim_corpus: true,
+        reduce_inputs: true,
+        corpus_dir: Path.join(tmp_dir, "c_trim"),
+        crashes_dir: Path.join(tmp_dir, "cr_trim"),
+        status_interval_ms: 0,
+        io: false
+      )
+
+    {:ok, [no_trim]} =
+      Engine.run([CleanTarget],
+        max_runs: 5_000,
+        time_ms: 0,
+        seed: 7,
+        trim_corpus: false,
+        reduce_inputs: false,
+        corpus_dir: Path.join(tmp_dir, "c_notrim"),
+        crashes_dir: Path.join(tmp_dir, "cr_notrim"),
+        status_interval_ms: 0,
+        io: false
+      )
+
+    assert with_trim.features >= no_trim.features
+    assert with_trim.corpus_bytes <= no_trim.corpus_bytes
+  end
 end

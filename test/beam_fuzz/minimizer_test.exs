@@ -28,4 +28,27 @@ defmodule BeamFuzz.MinimizerTest do
 
     assert Minimizer.minimize(<<?X, 0x99, ?Y>>, fails?, zero_bytes: false) == <<?X, 0x99, ?Y>>
   end
+
+  test "minimize_stateful threads accumulator and supports early :halt" do
+    bin = <<"AAAABBBBCCCC">>
+
+    {res, steps} =
+      Minimizer.minimize_stateful(
+        bin,
+        0,
+        fn cand, count ->
+          if count >= 3 do
+            {:halt, count}
+          else
+            {:binary.match(cand, "BBBB") != :nomatch, count + 1}
+          end
+        end,
+        zero_bytes: false,
+        max_steps: 256
+      )
+
+    assert steps == 3
+    assert :binary.match(res, "BBBB") != :nomatch
+    assert byte_size(res) <= byte_size(bin)
+  end
 end
