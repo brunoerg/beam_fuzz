@@ -7,6 +7,7 @@ native JIT `:line_counters` and BEAM-specific security invariants.
 
 - **Zero external dependencies** — pure Elixir + OTP stdlib/kernel. No Rust toolchain, no C NIFs, no `mix.exs` compiler changes.
 - **Near-native JIT coverage** — recompiles target BEAM modules in memory from their `:debug_info` chunks with `:line_coverage` under `:code.set_coverage_mode(:line_counters)`, driving AFL-style log2 hit-count buckets at tens of thousands of executions per second.
+- **Structured & stateful fuzzing (`BeamFuzz.DataProvider`)** — LLVM `FuzzedDataProvider`-style typed consumer for fuzzing stateful protocols, GenServers, and multi-step API sequences.
 - **BEAM-native security invariants** — catches not just crashes, but also:
   - Atom-table leaks (`:no_atom_leak`)
   - Algorithmic complexity / CPU DoS amplification (`{:reductions, floor: ..., per_byte: ...}`)
