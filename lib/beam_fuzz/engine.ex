@@ -22,6 +22,7 @@ defmodule BeamFuzz.Engine do
   @default_status_interval_ms 5_000
   @default_slice_ms 5_000
   @default_sync_interval_ms 2_000
+  @default_mutate_depth 5
 
   @doc """
   Runs a fuzzing campaign across `targets` (a list of `BeamFuzz.Target` modules).
@@ -43,6 +44,10 @@ defmodule BeamFuzz.Engine do
     * `:slice_ms` — round-robin slice duration in continuous multi-target mode (default `5_000`).
     * `:keep_going` — continue fuzzing after finding a crash, deduplicating by signature (default `false`).
     * `:check_atoms` — enforce `:no_atom_leak` invariant (default `true`).
+    * `:exec_each_step` — evaluate each intermediate step of a mutation chain
+      (libFuzzer `MutateDepth` style; default `true`).
+    * `:mutate_depth` — max steps per mutation chain when `:exec_each_step` is
+      enabled (default `5`).
     * `:worker_id` — optional worker identifier (used by `BeamFuzz.Pool` to prefix logs).
     * `:io` — print banner, status lines, and summary (default `true`).
 
@@ -72,6 +77,8 @@ defmodule BeamFuzz.Engine do
       keep_going?: Keyword.get(opts, :keep_going, false),
       check_atoms?: Keyword.get(opts, :check_atoms, true),
       auto_dictionary?: Keyword.get(opts, :auto_dictionary, true),
+      exec_each_step?: Keyword.get(opts, :exec_each_step, true),
+      mutate_depth: Keyword.get(opts, :mutate_depth, @default_mutate_depth),
       worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
@@ -289,18 +296,53 @@ defmodule BeamFuzz.Engine do
       true ->
         {parent_id, base, rng} = Scheduler.pick_entry(state.scheduler, rng)
 
-        {cand, rng} =
-          Mutator.mutate(base, rng,
+        {state, rng} =
+          if cfg.exec_each_step? do
+            {depth, rng} = Mutator.rand_range(rng, 1, cfg.mutate_depth)
+            exec_step_chain(depth, base, parent_id, state, rng, cfg)
+          else
+            {cand, rng} =
+              Mutator.mutate(base, rng,
+                corpus: state.scheduler.corpus_tuple,
+                dictionary: state.dict_tuple,
+                max_bytes: state.max_input_bytes,
+                repair: state.repair,
+                repair_rate: state.repair_rate
+              )
+
+            state = eval_input(state, cand, false, parent_id, cfg)
+            state = maybe_periodic_tasks(state, cfg)
+            {state, rng}
+          end
+
+        fuzz_loop(state, rng, deadline, cfg)
+    end
+  end
+
+  defp exec_step_chain(0, _cur, _parent_id, state, rng, _cfg), do: {state, rng}
+
+  defp exec_step_chain(steps_left, cur, parent_id, state, rng, cfg) do
+    cond do
+      stop_for_crash?(state, cfg) ->
+        {state, rng}
+
+      cfg.max_runs > 0 and state.execs >= cfg.max_runs ->
+        {state, rng}
+
+      true ->
+        {cand, _op, rng} =
+          Mutator.mutate_one(cur, rng,
             corpus: state.scheduler.corpus_tuple,
             dictionary: state.dict_tuple,
-            max_bytes: state.max_input_bytes,
-            repair: state.repair,
-            repair_rate: state.repair_rate
+            max_bytes: state.max_input_bytes
           )
 
-        state = eval_input(state, cand, false, parent_id, cfg)
+        {eval_cand, rng} =
+          Mutator.maybe_repair(cand, state.repair, state.repair_rate, state.max_input_bytes, rng)
+
+        state = eval_input(state, eval_cand, false, parent_id, cfg)
         state = maybe_periodic_tasks(state, cfg)
-        fuzz_loop(state, rng, deadline, cfg)
+        exec_step_chain(steps_left - 1, cand, parent_id, state, rng, cfg)
     end
   end
 

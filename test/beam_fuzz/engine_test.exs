@@ -62,4 +62,32 @@ defmodule BeamFuzz.EngineTest do
     assert crash.execs_at_crash <= summary.execs
     assert File.read!(crash.path) == "FUZZ"
   end
+
+  @tag :tmp_dir
+  test "exec_each_step: true and false both respect max_runs and stay deterministic", %{
+    tmp_dir: tmp_dir
+  } do
+    for exec_each? <- [true, false] do
+      run = fn tag ->
+        {:ok, [sum]} =
+          Engine.run([CleanTarget],
+            max_runs: 400,
+            time_ms: 0,
+            seed: 99,
+            exec_each_step: exec_each?,
+            corpus_dir: Path.join(tmp_dir, "c_#{exec_each?}_#{tag}"),
+            crashes_dir: Path.join(tmp_dir, "cr_#{exec_each?}_#{tag}"),
+            status_interval_ms: 0,
+            io: false
+          )
+
+        {sum.execs, sum.features, sum.lines_hit, sum.corpus_size}
+      end
+
+      r1 = run.(1)
+      r2 = run.(2)
+      assert r1 == r2
+      assert elem(r1, 0) == 400
+    end
+  end
 end
