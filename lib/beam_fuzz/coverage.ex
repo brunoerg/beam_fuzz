@@ -113,6 +113,24 @@ defmodule BeamFuzz.Coverage do
     end)
   end
 
+  @doc "Returns a list of `{mod, probe_idx}` keys with non-zero hit counts."
+  @spec hit_probes([module()]) :: [{module(), non_neg_integer()}]
+  def hit_probes(modules) when is_list(modules) do
+    Enum.reduce(modules, [], fn mod, acc ->
+      collect_hit_probes(:code.get_coverage(:line, mod), mod, 0, acc)
+    end)
+  end
+
+  defp collect_hit_probes([], _mod, _idx, acc), do: acc
+
+  defp collect_hit_probes([{_line, 0} | rest], mod, idx, acc) do
+    collect_hit_probes(rest, mod, idx + 1, acc)
+  end
+
+  defp collect_hit_probes([{_line, _count} | rest], mod, idx, acc) do
+    collect_hit_probes(rest, mod, idx + 1, [{mod, idx} | acc])
+  end
+
   @doc """
   Reads current line counters for `modules` and updates `lines_hit` (unique
   `{mod, line}` keys) and `cov_buckets` (per-probe AFL-style log2 hit-count

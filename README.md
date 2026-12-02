@@ -6,7 +6,7 @@ native JIT `:line_counters` and BEAM-specific security invariants.
 ## Why BeamFuzz?
 
 - **Zero external dependencies** — pure Elixir + OTP stdlib/kernel. No Rust toolchain, no C NIFs, no `mix.exs` compiler changes.
-- **Near-native JIT coverage** — recompiles target BEAM modules in memory from their `:debug_info` chunks with `:line_coverage` under `:code.set_coverage_mode(:line_counters)`, driving AFL-style log2 hit-count buckets at tens of thousands of executions per second.
+- **Near-native JIT coverage** — recompiles target BEAM modules in memory from their `:debug_info` chunks with `:line_coverage` under `:code.set_coverage_mode(:line_counters)`, driving AFL-style log2 hit-count buckets and energy-weighted corpus scheduling at tens to hundreds of thousands of executions per second.
 - **Automatic BEAM bytecode dictionary** — extracts magic bytes, command strings, binary pattern prefixes, and integer constants directly from target `.beam` `LitT` chunks and `:debug_info` forms with zero manual configuration.
 - **Structured & stateful fuzzing (`BeamFuzz.DataProvider`)** — LLVM `FuzzedDataProvider`-style typed consumer for fuzzing stateful protocols, GenServers, and multi-step API sequences.
 - **BEAM-native security invariants** — catches not just crashes, but also:

@@ -14,7 +14,7 @@ defmodule BeamFuzz.Engine do
       worker processes share newly discovered coverage-increasing inputs.
   """
 
-  alias BeamFuzz.{Corpus, Coverage, Dictionary, Minimizer, Mutator, Oracle, Target}
+  alias BeamFuzz.{Corpus, Coverage, Dictionary, Minimizer, Mutator, Oracle, Scheduler, Target}
 
   @default_time_ms 5_000
   @default_max_corpus 512
@@ -171,9 +171,7 @@ defmodule BeamFuzz.Engine do
       max_input_bytes: Target.max_input_bytes(target),
       repair: Target.repair_fun(target),
       repair_rate: Target.repair_rate(target),
-      corpus: [],
-      corpus_tuple: {},
-      corpus_hashes: MapSet.new(),
+      scheduler: Scheduler.new(cfg.max_corpus),
       synced_files: synced_files,
       lines_hit: MapSet.new(),
       cov_buckets: %{},
@@ -206,9 +204,9 @@ defmodule BeamFuzz.Engine do
         end
       end)
 
-    # Guarantee at least one entry in corpus_tuple even if all seeds crashed.
-    if tuple_size(state.corpus_tuple) == 0 do
-      add_to_corpus(state, <<>>, false, true, cfg)
+    # Guarantee at least one entry in scheduler even if all seeds crashed.
+    if Scheduler.size(state.scheduler) == 0 do
+      add_to_corpus(state, <<>>, [], false, true, cfg)
     else
       state
     end
@@ -288,12 +286,11 @@ defmodule BeamFuzz.Engine do
         {state, rng}
 
       true ->
-        {idx, rng} = :rand.uniform_s(tuple_size(state.corpus_tuple), rng)
-        base = elem(state.corpus_tuple, idx - 1)
+        {base, rng} = Scheduler.pick(state.scheduler, rng)
 
         {cand, rng} =
           Mutator.mutate(base, rng,
-            corpus: state.corpus_tuple,
+            corpus: state.scheduler.corpus_tuple,
             dictionary: state.dict_tuple,
             max_bytes: state.max_input_bytes,
             repair: state.repair,
@@ -322,7 +319,8 @@ defmodule BeamFuzz.Engine do
         }
 
         if new_line? or new_bucket? or seed? do
-          add_to_corpus(state, input, new_line?, seed?, cfg)
+          probes = Coverage.hit_probes(state.mods)
+          add_to_corpus(state, input, probes, new_line?, seed?, cfg)
         else
           state
         end
@@ -376,36 +374,27 @@ defmodule BeamFuzz.Engine do
     end
   end
 
-  defp add_to_corpus(state, input, new_line?, seed?, cfg) do
-    h = :crypto.hash(:sha256, input)
-
-    if MapSet.member?(state.corpus_hashes, h) do
-      state
-    else
-      corpus =
-        if length(state.corpus) >= cfg.max_corpus do
-          [input | Enum.take(Enum.sort_by(state.corpus, &byte_size/1), cfg.max_corpus - 1)]
-        else
-          [input | state.corpus]
-        end
-
-      {saved_count, synced_files} =
-        if cfg.save_corpus? and new_line? and not seed? and
-             byte_size(input) <= cfg.max_saved_bytes do
-          {:ok, path} = Corpus.save_one(cfg.corpus_dir, state.target_name, input)
-          {state.saved_count + 1, MapSet.put(state.synced_files, Path.basename(path))}
-        else
-          {state.saved_count, state.synced_files}
-        end
-
-      %{
+  defp add_to_corpus(state, input, probes, new_line?, seed?, cfg) do
+    case Scheduler.add(state.scheduler, input, probes, new_line? and not seed?) do
+      {:duplicate, _sched} ->
         state
-        | corpus: corpus,
-          corpus_tuple: List.to_tuple(corpus),
-          corpus_hashes: MapSet.put(state.corpus_hashes, h),
-          synced_files: synced_files,
-          saved_count: saved_count
-      }
+
+      {:added, scheduler} ->
+        {saved_count, synced_files} =
+          if cfg.save_corpus? and new_line? and not seed? and
+               byte_size(input) <= cfg.max_saved_bytes do
+            {:ok, path} = Corpus.save_one(cfg.corpus_dir, state.target_name, input)
+            {state.saved_count + 1, MapSet.put(state.synced_files, Path.basename(path))}
+          else
+            {state.saved_count, state.synced_files}
+          end
+
+        %{
+          state
+          | scheduler: scheduler,
+            synced_files: synced_files,
+            saved_count: saved_count
+        }
     end
   end
 
@@ -445,7 +434,7 @@ defmodule BeamFuzz.Engine do
                     {:ok, bin} ->
                       h = :crypto.hash(:sha256, bin)
 
-                      if MapSet.member?(acc.corpus_hashes, h) do
+                      if Scheduler.member?(acc.scheduler, h) do
                         acc
                       else
                         acc = eval_input(acc, bin, true, cfg)
@@ -509,7 +498,7 @@ defmodule BeamFuzz.Engine do
       "  #{w_prefix}[#{state.target_name}]#{tag} " <>
         "execs=#{state.execs} (#{rate}/s)  " <>
         "lines=#{hit}/#{state.total_lines} (#{pct}%)  " <>
-        "corpus=#{length(state.corpus)}  " <>
+        "corpus=#{Scheduler.size(state.scheduler)}  " <>
         "saved=#{state.saved_count}  " <>
         "crashes=#{length(state.crashes)}"
     )
@@ -532,7 +521,7 @@ defmodule BeamFuzz.Engine do
       total_lines: state.total_lines,
       coverage_pct:
         if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),
-      corpus_size: length(state.corpus),
+      corpus_size: Scheduler.size(state.scheduler),
       dict_size: tuple_size(state.dict_tuple),
       saved_count: state.saved_count,
       synced_count: state.synced_count,
