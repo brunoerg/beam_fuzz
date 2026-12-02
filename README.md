@@ -6,7 +6,9 @@ native JIT `:line_counters` and BEAM-specific security invariants.
 ## Why BeamFuzz?
 
 - **Zero external dependencies** — pure Elixir + OTP stdlib/kernel. No Rust toolchain, no C NIFs, no `mix.exs` compiler changes.
-- **Near-native JIT coverage** — recompiles target BEAM modules in memory from their `:debug_info` chunks with `:line_coverage` under `:code.set_coverage_mode(:line_counters)`, driving AFL-style log2 hit-count buckets at tens of thousands of executions per second.
+- **Near-native JIT coverage** — recompiles target BEAM modules in memory from their `:debug_info` chunks with `:line_coverage` under `:code.set_coverage_mode(:line_counters)`, driving AFL-style log2 hit-count buckets and energy-weighted corpus scheduling at tens to hundreds of thousands of executions per second.
+- **Automatic BEAM bytecode dictionary** — extracts magic bytes, command strings, binary pattern prefixes, and integer constants directly from target `.beam` `LitT` chunks and `:debug_info` forms with zero manual configuration.
+- **Structured & stateful fuzzing (`BeamFuzz.DataProvider`)** — LLVM `FuzzedDataProvider`-style typed consumer for fuzzing stateful protocols, GenServers, and multi-step API sequences.
 - **BEAM-native security invariants** — catches not just crashes, but also:
   - Atom-table leaks (`:no_atom_leak`)
   - Algorithmic complexity / CPU DoS amplification (`{:reductions, floor: ..., per_byte: ...}`)
@@ -85,8 +87,10 @@ mix fuzz parser --jobs 4 --time 60 --save-corpus --corpus ../my-corpus
 mix fuzz.repro parser
 mix fuzz.repro parser tmp/fuzz_crashes/parser/crash-abc123.bin --minimize
 
-# Generate a per-module line coverage report (with exact uncovered source lines)
+# Generate a per-module line coverage report (text, LCOV, or HTML)
 mix fuzz.cov parser --corpus ../my-corpus --uncovered
+mix fuzz.cov parser --corpus ../my-corpus --format lcov --output lcov.info
+mix fuzz.cov parser --corpus ../my-corpus --format html --output tmp/coverage.html
 
 # Minimize an on-disk corpus via greedy set-cover
 mix fuzz.cmin parser --corpus ../my-corpus

@@ -71,6 +71,9 @@ defmodule BeamFuzz.Target do
   @doc "Optional list of domain-specific byte tokens injected by the mutator."
   @callback dictionary() :: [binary()]
 
+  @doc "Whether to auto-extract literal dictionary tokens from target BEAM bytecode (default `true`)."
+  @callback auto_dictionary?() :: boolean()
+
   @doc "Maximum byte length of mutated inputs generated for this target."
   @callback max_input_bytes() :: pos_integer()
 
@@ -87,6 +90,7 @@ defmodule BeamFuzz.Target do
     name: 0,
     invariants: 0,
     dictionary: 0,
+    auto_dictionary?: 0,
     max_input_bytes: 0,
     repair: 1,
     repair_rate: 0,
@@ -106,6 +110,7 @@ defmodule BeamFuzz.Target do
       @beam_fuzz_modules Keyword.get(opts, :modules, [])
       @beam_fuzz_invariants Keyword.get(opts, :invariants, default_invariants)
       @beam_fuzz_dictionary Keyword.get(opts, :dictionary, [])
+      @beam_fuzz_auto_dictionary Keyword.get(opts, :auto_dictionary, true)
       @beam_fuzz_max_input_bytes Keyword.get(opts, :max_input_bytes, default_max_input_bytes)
       @beam_fuzz_repair_rate Keyword.get(opts, :repair_rate, default_repair_rate)
 
@@ -122,6 +127,9 @@ defmodule BeamFuzz.Target do
       def dictionary, do: @beam_fuzz_dictionary
 
       @impl BeamFuzz.Target
+      def auto_dictionary?, do: @beam_fuzz_auto_dictionary
+
+      @impl BeamFuzz.Target
       def max_input_bytes, do: @beam_fuzz_max_input_bytes
 
       @impl BeamFuzz.Target
@@ -134,6 +142,7 @@ defmodule BeamFuzz.Target do
                      modules: 0,
                      invariants: 0,
                      dictionary: 0,
+                     auto_dictionary?: 0,
                      max_input_bytes: 0,
                      repair_rate: 0,
                      warmup: 0
@@ -188,6 +197,14 @@ defmodule BeamFuzz.Target do
   @spec dictionary(module()) :: [binary()]
   def dictionary(target) when is_atom(target) do
     if function_exported?(target, :dictionary, 0), do: target.dictionary(), else: []
+  end
+
+  @doc "Returns `true` if automatic BEAM bytecode dictionary extraction is enabled for `target`."
+  @spec auto_dictionary?(module()) :: boolean()
+  def auto_dictionary?(target) when is_atom(target) do
+    if function_exported?(target, :auto_dictionary?, 0),
+      do: target.auto_dictionary?(),
+      else: true
   end
 
   @doc "Returns the maximum mutated input size in bytes for `target`."

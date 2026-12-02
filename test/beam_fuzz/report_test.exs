@@ -30,5 +30,20 @@ defmodule BeamFuzz.ReportTest do
     assert detailed =~ "Uncovered lines in BeamFuzz.Test.DemoParser"
     assert detailed =~ "test/support/demo_parser.ex"
     assert detailed =~ "def decode(<<4, _::binary>>) do"
+
+    lcov = Report.format_lcov(report)
+    assert lcov =~ "TN:demo_clean"
+    assert lcov =~ "SF:test/support/demo_parser.ex"
+    assert lcov =~ "DA:"
+    assert lcov =~ "LF:#{report.total_lines}"
+    assert lcov =~ "LH:#{report.total_hit}"
+    assert lcov =~ "end_of_record"
+
+    html = Report.format_html(report)
+    assert html =~ "<!DOCTYPE html>"
+    assert html =~ "BeamFuzz Coverage"
+    assert html =~ "BeamFuzz.Test.DemoParser"
+    assert html =~ "class=\"line hit\""
+    assert html =~ "class=\"line miss\""
   end
 end

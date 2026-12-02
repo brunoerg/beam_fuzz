@@ -29,6 +29,7 @@ defmodule BeamFuzz.Pool do
           elapsed_ms: s.elapsed_ms,
           lines_hit: s.lines_hit,
           total_lines: s.total_lines,
+          features: Map.get(s, :features, 0),
           corpus_size: s.corpus_size,
           saved_count: s.saved_count,
           synced_count: Map.get(s, :synced_count, 0),
@@ -114,6 +115,7 @@ defmodule BeamFuzz.Pool do
     sync_s = Keyword.get(opts, :sync_interval_s, 2)
     keep_going? = Keyword.get(opts, :keep_going, false)
     check_atoms? = Keyword.get(opts, :check_atoms, true)
+    auto_dictionary? = Keyword.get(opts, :auto_dictionary, true)
     require_paths = Keyword.get(opts, :require, [])
     app_start? = Keyword.get(opts, :app_start, false)
     io? = Keyword.get(opts, :io, true)
@@ -170,6 +172,7 @@ defmodule BeamFuzz.Pool do
               status_interval_ms: max(status_s, 0) * 1_000,
               keep_going: keep_going?,
               check_atoms: check_atoms?,
+              auto_dictionary: auto_dictionary?,
               io: true
             ]
           }
@@ -372,6 +375,7 @@ defmodule BeamFuzz.Pool do
         execs = Enum.sum(Enum.map(t_summaries, & &1.execs))
         max_hit = t_summaries |> Enum.map(& &1.lines_hit) |> Enum.max(fn -> 0 end)
         total_lines = t_summaries |> Enum.map(& &1.total_lines) |> Enum.max(fn -> 0 end)
+        max_ft = t_summaries |> Enum.map(&Map.get(&1, :features, 0)) |> Enum.max(fn -> 0 end)
         saved = Enum.sum(Enum.map(t_summaries, & &1.saved_count))
         synced = Enum.sum(Enum.map(t_summaries, & &1.synced_count))
 
@@ -387,6 +391,7 @@ defmodule BeamFuzz.Pool do
           execs_per_sec: round(execs * 1_000 / wall_ms),
           lines_hit: max_hit,
           total_lines: total_lines,
+          features: max_ft,
           coverage_pct:
             if(total_lines > 0, do: Float.round(max_hit * 100.0 / total_lines, 1), else: 0.0),
           saved_count: saved,

@@ -27,6 +27,7 @@ defmodule Mix.Tasks.Fuzz do
     * `--sync-interval <seconds>` — cross-worker corpus sync interval when `--jobs > 1` (default: `2`)
     * `--keep-going` — keep fuzzing after crashes (deduplicated by signature)
     * `--no-atom-check` — disable `:no_atom_leak` invariant
+    * `--no-auto-dict` — disable automatic BEAM bytecode literal dictionary extraction
     * `--no-compile` — skip running `mix compile` before fuzzing
     * `--require <path>` — require extra target file(s) or directory (repeatable)
     * `--app-start` — start the OTP application before fuzzing (default: compile only)
@@ -50,6 +51,7 @@ defmodule Mix.Tasks.Fuzz do
     sync_interval: :integer,
     keep_going: :boolean,
     atom_check: :boolean,
+    auto_dict: :boolean,
     compile: :boolean,
     require: :keep,
     app_start: :boolean
@@ -106,6 +108,7 @@ defmodule Mix.Tasks.Fuzz do
         sync_interval_s: Keyword.get(opts, :sync_interval, 2),
         keep_going: Keyword.get(opts, :keep_going, false),
         check_atoms: Keyword.get(opts, :atom_check, true),
+        auto_dictionary: Keyword.get(opts, :auto_dict, true),
         require: require_paths,
         app_start: Keyword.get(opts, :app_start, false)
       ]
@@ -143,7 +146,8 @@ defmodule Mix.Tasks.Fuzz do
         max_corpus: Keyword.get(opts, :max_corpus, 512),
         status_interval_ms: max(status_s, 0) * 1_000,
         keep_going: Keyword.get(opts, :keep_going, false),
-        check_atoms: Keyword.get(opts, :atom_check, true)
+        check_atoms: Keyword.get(opts, :atom_check, true),
+        auto_dictionary: Keyword.get(opts, :auto_dict, true)
       ]
       |> maybe_put(:seed, Keyword.get(opts, :seed))
       |> maybe_put(:corpus_dir, Keyword.get(opts, :corpus))

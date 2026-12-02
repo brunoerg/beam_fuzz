@@ -51,3 +51,23 @@ defmodule BeamFuzz.Test.MagicCrashTarget do
     DemoParser.decode_buggy(input)
   end
 end
+
+defmodule BeamFuzz.Test.AutoDictCrashTarget do
+  @moduledoc false
+
+  use BeamFuzz.Target,
+    name: "demo_auto_dict_crash",
+    modules: [BeamFuzz.Test.DemoParser],
+    invariants: [:no_crash],
+    max_input_bytes: 64
+
+  alias BeamFuzz.Test.DemoParser
+
+  @impl true
+  def seeds, do: [<<0, 0, 0, 0>>]
+
+  @impl true
+  def run(input) do
+    DemoParser.decode_magic_header(input)
+  end
+end
