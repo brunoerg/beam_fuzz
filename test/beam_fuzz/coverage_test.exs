@@ -49,4 +49,26 @@ defmodule BeamFuzz.CoverageTest do
     assert Coverage.hit_bucket(64) == 6
     assert Coverage.hit_bucket(65) == 7
   end
+
+  test "update_features tracks distinct {probe, bucket} feature count via bitmasks" do
+    Coverage.instrument!([DemoParser])
+
+    Coverage.reset([DemoParser])
+    _ = DemoParser.decode(<<>>)
+    {nl1?, nf1?, h1, b1, ft1} = Coverage.update_features([DemoParser], MapSet.new(), %{}, 0)
+    assert nl1?
+    assert nf1?
+    assert ft1 > 0
+    assert ft1 == Coverage.feature_count(b1)
+
+    # Calling decode twice in one reset hits a higher bucket (count=2) -> new feature without new line!
+    Coverage.reset([DemoParser])
+    _ = DemoParser.decode(<<>>)
+    _ = DemoParser.decode(<<>>)
+    {nl2?, nf2?, _h2, b2, ft2} = Coverage.update_features([DemoParser], h1, b1, ft1)
+    refute nl2?
+    assert nf2?
+    assert ft2 > ft1
+    assert ft2 == Coverage.feature_count(b2)
+  end
 end

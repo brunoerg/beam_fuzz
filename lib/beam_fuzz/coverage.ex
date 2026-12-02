@@ -8,8 +8,11 @@ defmodule BeamFuzz.Coverage do
   or compiled `.beam` files on disk, while running at near-native JIT speed.
   """
 
+  import Bitwise
+
   @type line_key :: {module(), non_neg_integer()}
   @type bucket :: 1..7
+  @type bucket_mask :: non_neg_integer()
 
   @doc "Returns `true` if the current Erlang VM supports native coverage."
   @spec supported?() :: boolean()
@@ -133,17 +136,42 @@ defmodule BeamFuzz.Coverage do
 
   @doc """
   Reads current line counters for `modules` and updates `lines_hit` (unique
-  `{mod, line}` keys) and `cov_buckets` (per-probe AFL-style log2 hit-count
-  buckets, preserving branch granularity when multiple probes share a line).
+  `{mod, line}` keys) and `cov_buckets` (per-probe 7-bit AFL/libFuzzer hit-count
+  bucket bitmasks, preserving branch granularity when multiple probes share a line).
 
-  Returns `{new_line?, new_bucket?, lines_hit, cov_buckets}`.
+  Returns `{new_line?, new_feature?, lines_hit, cov_buckets}`.
   """
-  @spec update([module()], MapSet.t(line_key()), %{optional(line_key()) => bucket()}) ::
-          {boolean(), boolean(), MapSet.t(line_key()), %{optional(line_key()) => bucket()}}
+  @spec update([module()], MapSet.t(line_key()), %{optional(line_key()) => bucket_mask()}) ::
+          {boolean(), boolean(), MapSet.t(line_key()), %{optional(line_key()) => bucket_mask()}}
   def update(modules, lines_hit, cov_buckets) do
-    Enum.reduce(modules, {false, false, lines_hit, cov_buckets}, fn mod, acc ->
+    {nl, nf, lh, cb, _ft} = update_features(modules, lines_hit, cov_buckets, 0)
+    {nl, nf, lh, cb}
+  end
+
+  @doc """
+  Same as `update/3`, also maintaining the running libFuzzer-style feature count
+  (`ft`, number of distinct `{probe, log2_hit_bucket}` pairs observed).
+
+  Returns `{new_line?, new_feature?, lines_hit, cov_buckets, feature_count}`.
+  """
+  @spec update_features(
+          [module()],
+          MapSet.t(line_key()),
+          %{optional(line_key()) => bucket_mask()},
+          non_neg_integer()
+        ) ::
+          {boolean(), boolean(), MapSet.t(line_key()), %{optional(line_key()) => bucket_mask()},
+           non_neg_integer()}
+  def update_features(modules, lines_hit, cov_buckets, ft_count) do
+    Enum.reduce(modules, {false, false, lines_hit, cov_buckets, ft_count}, fn mod, acc ->
       update_entries(:code.get_coverage(:line, mod), mod, 0, acc)
     end)
+  end
+
+  @doc "Counts total distinct `{probe, bucket}` features recorded in `cov_buckets`."
+  @spec feature_count(%{optional(line_key()) => bucket_mask()}) :: non_neg_integer()
+  def feature_count(cov_buckets) when is_map(cov_buckets) do
+    :maps.fold(fn _k, mask, acc -> acc + popcount7(mask) end, 0, cov_buckets)
   end
 
   defp update_entries([], _mod, _idx, acc), do: acc
@@ -152,24 +180,34 @@ defmodule BeamFuzz.Coverage do
     update_entries(rest, mod, idx + 1, acc)
   end
 
-  defp update_entries([{line, count} | rest], mod, idx, {nl, nb, lh, cb}) do
+  defp update_entries([{line, count} | rest], mod, idx, {nl, nf, lh, cb, ft}) do
     probe_key = {mod, idx}
-    bucket = hit_bucket(count)
+    bit = 1 <<< (hit_bucket(count) - 1)
     prev = Map.get(cb, probe_key, 0)
 
     next_acc =
       cond do
         prev == 0 ->
-          {true, true, MapSet.put(lh, {mod, line}), Map.put(cb, probe_key, bucket)}
+          {true, true, MapSet.put(lh, {mod, line}), Map.put(cb, probe_key, bit), ft + 1}
 
-        bucket > prev ->
-          {nl, true, lh, Map.put(cb, probe_key, bucket)}
+        (prev &&& bit) == 0 ->
+          {nl, true, lh, Map.put(cb, probe_key, prev ||| bit), ft + 1}
 
         true ->
-          {nl, nb, lh, cb}
+          {nl, nf, lh, cb, ft}
       end
 
     update_entries(rest, mod, idx + 1, next_acc)
+  end
+
+  defp popcount7(mask) do
+    (mask &&& 1) +
+      (mask >>> 1 &&& 1) +
+      (mask >>> 2 &&& 1) +
+      (mask >>> 3 &&& 1) +
+      (mask >>> 4 &&& 1) +
+      (mask >>> 5 &&& 1) +
+      (mask >>> 6 &&& 1)
   end
 
   @doc "Maps a positive execution count to an AFL/libFuzzer-style log2 bucket (`1..7`)."

@@ -27,6 +27,7 @@ defmodule BeamFuzz.EngineTest do
     assert summary.execs >= 1_500
     assert summary.crashes == []
     assert summary.lines_hit > 0
+    assert summary.features >= summary.lines_hit
     assert summary.saved_count > 0
     assert length(Corpus.load(corpus_dir, CleanTarget)) == summary.saved_count
   end

@@ -30,6 +30,8 @@ defmodule Mix.Tasks.FuzzTasksTest do
 
     assert fuzz_out =~ "BeamFuzz"
     assert fuzz_out =~ "[demo_clean]"
+    assert fuzz_out =~ "cov="
+    assert fuzz_out =~ "ft="
     assert fuzz_out =~ "0 failures"
 
     cov_out =

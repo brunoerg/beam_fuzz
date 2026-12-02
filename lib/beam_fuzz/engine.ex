@@ -175,6 +175,7 @@ defmodule BeamFuzz.Engine do
       synced_files: synced_files,
       lines_hit: MapSet.new(),
       cov_buckets: %{},
+      features: 0,
       total_lines: total_lines,
       execs: 0,
       saved_count: 0,
@@ -206,7 +207,7 @@ defmodule BeamFuzz.Engine do
 
     # Guarantee at least one entry in scheduler even if all seeds crashed.
     if Scheduler.size(state.scheduler) == 0 do
-      add_to_corpus(state, <<>>, [], false, true, cfg)
+      add_to_corpus(state, <<>>, [], false, false, true, cfg)
     else
       state
     end
@@ -308,19 +309,20 @@ defmodule BeamFuzz.Engine do
 
     case Oracle.check(state.target, input, check_atoms: cfg.check_atoms?) do
       :ok ->
-        {new_line?, new_bucket?, lines_hit, cov_buckets} =
-          Coverage.update(state.mods, state.lines_hit, state.cov_buckets)
+        {new_line?, new_ft?, lines_hit, cov_buckets, features} =
+          Coverage.update_features(state.mods, state.lines_hit, state.cov_buckets, state.features)
 
         state = %{
           state
           | execs: state.execs + 1,
             lines_hit: lines_hit,
-            cov_buckets: cov_buckets
+            cov_buckets: cov_buckets,
+            features: features
         }
 
-        if new_line? or new_bucket? or seed? do
+        if new_line? or new_ft? or seed? do
           probes = Coverage.hit_probes(state.mods)
-          add_to_corpus(state, input, probes, new_line?, seed?, cfg)
+          add_to_corpus(state, input, probes, new_line?, new_ft?, seed?, cfg)
         else
           state
         end
@@ -374,14 +376,14 @@ defmodule BeamFuzz.Engine do
     end
   end
 
-  defp add_to_corpus(state, input, probes, new_line?, seed?, cfg) do
+  defp add_to_corpus(state, input, probes, new_line?, new_ft?, seed?, cfg) do
     case Scheduler.add(state.scheduler, input, probes, new_line? and not seed?) do
       {:duplicate, _sched} ->
         state
 
       {:added, scheduler} ->
         {saved_count, synced_files} =
-          if cfg.save_corpus? and new_line? and not seed? and
+          if cfg.save_corpus? and (new_line? or new_ft?) and not seed? and
                byte_size(input) <= cfg.max_saved_bytes do
             {:ok, path} = Corpus.save_one(cfg.corpus_dir, state.target_name, input)
             {state.saved_count + 1, MapSet.put(state.synced_files, Path.basename(path))}
@@ -497,7 +499,8 @@ defmodule BeamFuzz.Engine do
     IO.puts(
       "  #{w_prefix}[#{state.target_name}]#{tag} " <>
         "execs=#{state.execs} (#{rate}/s)  " <>
-        "lines=#{hit}/#{state.total_lines} (#{pct}%)  " <>
+        "cov=#{hit}/#{state.total_lines} (#{pct}%)  " <>
+        "ft=#{state.features}  " <>
         "corpus=#{Scheduler.size(state.scheduler)}  " <>
         "saved=#{state.saved_count}  " <>
         "crashes=#{length(state.crashes)}"
@@ -519,6 +522,7 @@ defmodule BeamFuzz.Engine do
       execs_per_sec: round(state.execs * 1_000 / ms),
       lines_hit: hit,
       total_lines: state.total_lines,
+      features: state.features,
       coverage_pct:
         if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),
       corpus_size: Scheduler.size(state.scheduler),
