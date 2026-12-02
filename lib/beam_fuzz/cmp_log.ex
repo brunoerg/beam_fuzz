@@ -1,0 +1,475 @@
+defmodule BeamFuzz.CmpLog do
+  @moduledoc """
+  Runtime comparison feedback log and RedQueen-lite input-to-state candidate
+  generator (AFL++ CmpLog / libFuzzer TORC inspired).
+
+  Instrumented code checks a `:persistent_term` flag (`enabled?/0`) so the
+  overhead when disabled is a single cheap constant read. When enabled around a
+  single execution (`with_enabled/2`), logged comparison pairs are stored in a
+  bounded public ETS `:duplicate_bag` table (accessible across spawned target
+  processes) and converted into input-to-state replacement candidates plus a
+  short-lived TORC dictionary pool.
+  """
+
+  import Bitwise
+
+  @table :beam_fuzz_cmplog
+  @owner_name :beam_fuzz_cmplog_owner
+  @enabled_key {__MODULE__, :enabled?}
+  @counter_key {__MODULE__, :counter}
+  @max_entries_key {__MODULE__, :max_entries}
+
+  @default_max_entries 256
+  @default_max_candidates 128
+  @default_max_torc 64
+  @max_binary_len 64
+
+  @doc "Ensures the public CmpLog ETS table and counter exist."
+  @spec ensure_started() :: :ok
+  def ensure_started do
+    if :ets.whereis(@table) == :undefined do
+      parent = self()
+      ref = make_ref()
+
+      pid =
+        spawn(fn ->
+          try do
+            Process.register(self(), @owner_name)
+            :ets.new(@table, [:named_table, :public, :duplicate_bag, {:write_concurrency, true}])
+            send(parent, {ref, :ok})
+            table_owner_loop()
+          rescue
+            ArgumentError ->
+              send(parent, {ref, :already_started})
+          end
+        end)
+
+      receive do
+        {^ref, _} -> :ok
+      after
+        5_000 ->
+          Process.exit(pid, :kill)
+          :ok
+      end
+    end
+
+    case :persistent_term.get(@counter_key, nil) do
+      nil ->
+        :persistent_term.put(@counter_key, :counters.new(1, [:write_concurrency]))
+
+      _ ->
+        :ok
+    end
+
+    if :persistent_term.get(@enabled_key, :unset) == :unset do
+      :persistent_term.put(@enabled_key, false)
+    end
+
+    if :persistent_term.get(@max_entries_key, :unset) == :unset do
+      :persistent_term.put(@max_entries_key, @default_max_entries)
+    end
+
+    :ok
+  end
+
+  defp table_owner_loop do
+    receive do
+      :stop -> :ok
+    end
+  end
+
+  @doc "Returns `true` if CmpLog recording is currently active."
+  @spec enabled?() :: boolean()
+  def enabled? do
+    :persistent_term.get(@enabled_key, false)
+  end
+
+  @doc "Enables CmpLog recording."
+  @spec enable() :: :ok
+  def enable do
+    ensure_started()
+    :persistent_term.put(@enabled_key, true)
+    :ok
+  end
+
+  @doc "Disables CmpLog recording."
+  @spec disable() :: :ok
+  def disable do
+    :persistent_term.put(@enabled_key, false)
+    :ok
+  end
+
+  @doc "Clears the CmpLog ETS table and resets the per-execution entry counter."
+  @spec reset(pos_integer()) :: :ok
+  def reset(max_entries \\ @default_max_entries)
+      when is_integer(max_entries) and max_entries > 0 do
+    ensure_started()
+    :ets.delete_all_objects(@table)
+    counter = :persistent_term.get(@counter_key)
+    :counters.put(counter, 1, 0)
+    :persistent_term.put(@max_entries_key, max_entries)
+    :ok
+  end
+
+  @doc "Takes and clears all logged `{left, right}` comparison pairs from the table."
+  @spec take() :: [{term(), term()}]
+  def take do
+    if :ets.whereis(@table) == :undefined do
+      []
+    else
+      rows = :ets.tab2list(@table)
+      :ets.delete_all_objects(@table)
+
+      rows
+      |> Enum.map(fn {:cmp, a, b} -> {a, b} end)
+      |> Enum.uniq()
+    end
+  end
+
+  @doc """
+  Runs `fun.()` with CmpLog reset and enabled for that single execution,
+  always disabling CmpLog afterwards. Returns `{result, pairs}`.
+  """
+  @spec with_enabled(pos_integer(), (-> res)) :: {res, [{term(), term()}]} when res: var
+  def with_enabled(max_entries \\ @default_max_entries, fun) when is_function(fun, 0) do
+    reset(max_entries)
+    enable()
+
+    try do
+      res = fun.()
+      {res, take()}
+    after
+      disable()
+    end
+  end
+
+  # --- Instrumented runtime hooks --------------------------------------------
+
+  @doc "Instrumented comparison hook called by transformed BEAM modules."
+  @spec cmp(atom(), term(), term()) :: boolean()
+  def cmp(op, a, b) do
+    if :persistent_term.get(@enabled_key, false) do
+      record_pair(a, b)
+    end
+
+    eval_cmp(op, a, b)
+  end
+
+  @doc "Instrumented `case` literal hook called by transformed BEAM modules."
+  @spec log_case(term(), [binary() | integer()]) :: :ok
+  def log_case(subject, literals) when is_list(literals) do
+    if :persistent_term.get(@enabled_key, false) do
+      if interesting_operand?(subject) do
+        Enum.each(literals, fn lit ->
+          record_pair(subject, lit)
+        end)
+      end
+    end
+
+    :ok
+  end
+
+  @doc "Instrumented remote-call hook called by transformed BEAM modules."
+  @spec log_call(module(), atom(), list()) :: :ok
+  def log_call(mod, fun, args) do
+    if :persistent_term.get(@enabled_key, false) do
+      record_call(mod, fun, args)
+    end
+
+    :ok
+  end
+
+  defp eval_cmp(:==, a, b), do: a == b
+  defp eval_cmp(:"=:=", a, b), do: a === b
+  defp eval_cmp(:"/=", a, b), do: a != b
+  defp eval_cmp(:"=/=", a, b), do: a !== b
+  defp eval_cmp(:<, a, b), do: a < b
+  defp eval_cmp(:>, a, b), do: a > b
+  defp eval_cmp(:"=<", a, b), do: a <= b
+  defp eval_cmp(:>=, a, b), do: a >= b
+
+  defp record_call(:binary, fun, [subj, pattern | _]) when fun in [:match, :matches] do
+    log_binary_needles(subj, pattern)
+  end
+
+  defp record_call(:string, :prefix, [subj, prefix]) do
+    log_binary_needles(subj, prefix)
+  end
+
+  defp record_call(String, fun, [subj, pattern])
+       when fun in [:starts_with?, :ends_with?, :contains?] do
+    log_binary_needles(subj, pattern)
+  end
+
+  defp record_call(:lists, :member, [elem, list]) when is_list(list) do
+    if interesting_operand?(elem) do
+      list
+      |> Enum.take(16)
+      |> Enum.each(fn item -> record_pair(elem, item) end)
+    end
+  end
+
+  defp record_call(:maps, fun, [key, map | _]) when fun in [:get, :find] and is_map(map) do
+    if interesting_operand?(key) do
+      map
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.take(16)
+      |> Enum.each(fn k -> record_pair(key, k) end)
+    end
+  end
+
+  defp record_call(:erlang, fun, [bin | _])
+       when fun in [:binary_to_integer, :binary_to_atom, :binary_to_existing_atom] and
+              is_binary(bin) do
+    if byte_size(bin) in 1..@max_binary_len do
+      record_pair(bin, <<"0">>)
+    end
+  end
+
+  defp record_call(_mod, _fun, _args), do: :ok
+
+  defp log_binary_needles(subj, needle) when is_binary(subj) and is_binary(needle) do
+    nlen = byte_size(needle)
+
+    if nlen in 1..@max_binary_len do
+      if byte_size(subj) in 1..@max_binary_len do
+        record_pair(subj, needle)
+      else
+        if byte_size(subj) >= nlen do
+          record_pair(binary_part(subj, 0, nlen), needle)
+        else
+          record_pair(subj, needle)
+        end
+      end
+    end
+  end
+
+  defp log_binary_needles(subj, needles) when is_binary(subj) and is_list(needles) do
+    needles
+    |> Enum.take(16)
+    |> Enum.each(&log_binary_needles(subj, &1))
+  end
+
+  defp log_binary_needles(_subj, _other), do: :ok
+
+  defp record_pair(a, b) when a === b, do: :ok
+
+  defp record_pair(a, b) do
+    if interesting_operand?(a) or interesting_operand?(b) do
+      if valid_side?(a) and valid_side?(b) do
+        counter = :persistent_term.get(@counter_key, nil)
+        max_entries = :persistent_term.get(@max_entries_key, @default_max_entries)
+
+        if counter != nil and :counters.get(counter, 1) < max_entries do
+          :counters.add(counter, 1, 1)
+          :ets.insert(@table, {:cmp, a, b})
+        end
+      end
+    end
+
+    :ok
+  end
+
+  defp interesting_operand?(x) when is_binary(x), do: byte_size(x) in 1..@max_binary_len
+  defp interesting_operand?(x) when is_integer(x), do: true
+  defp interesting_operand?(_), do: false
+
+  defp valid_side?(x) when is_binary(x), do: byte_size(x) in 1..@max_binary_len
+  defp valid_side?(x) when is_integer(x), do: true
+  defp valid_side?(_), do: false
+
+  # --- RedQueen-lite input-to-state candidate & TORC generation --------------
+
+  @doc """
+  Generates deterministic input-to-state replacement candidates and TORC
+  dictionary tokens from logged `{a, b}` comparison pairs.
+
+  ## Options
+
+    * `:max_candidates` — maximum candidate inputs to return (default `128`).
+    * `:max_torc` — maximum TORC dictionary tokens to return (default `64`).
+    * `:max_bytes` — maximum candidate byte length (default `65_536`).
+
+  Returns `{candidates, torc_tokens}`.
+  """
+  @spec generate_candidates(binary(), [{term(), term()}], keyword()) :: {[binary()], [binary()]}
+  def generate_candidates(input, pairs, opts \\ [])
+      when is_binary(input) and is_list(pairs) do
+    max_candidates = Keyword.get(opts, :max_candidates, @default_max_candidates)
+    max_torc = Keyword.get(opts, :max_torc, @default_max_torc)
+    max_bytes = Keyword.get(opts, :max_bytes, 65_536)
+
+    {cands_rev, _seen, torc_rev, _torc_seen} =
+      Enum.reduce(pairs, {[], MapSet.new([input]), [], MapSet.new()}, fn {a, b}, acc ->
+        process_pair(input, a, b, max_candidates, max_torc, max_bytes, acc)
+      end)
+
+    {Enum.reverse(cands_rev), Enum.reverse(torc_rev)}
+  end
+
+  defp process_pair(
+         input,
+         a,
+         b,
+         max_cands,
+         max_torc,
+         max_bytes,
+         {cands, seen, torc, torc_seen}
+       )
+       when is_binary(a) and is_binary(b) do
+    {torc, torc_seen} = add_torc(torc, torc_seen, b, max_torc)
+    {torc, torc_seen} = add_torc(torc, torc_seen, a, max_torc)
+
+    {cands, seen} =
+      add_replacements(input, a, b, max_cands, max_bytes, cands, seen)
+
+    {cands, seen} =
+      add_replacements(input, b, a, max_cands, max_bytes, cands, seen)
+
+    {cands, seen, torc, torc_seen}
+  end
+
+  defp process_pair(
+         input,
+         a,
+         b,
+         max_cands,
+         max_torc,
+         max_bytes,
+         {cands, seen, torc, torc_seen}
+       )
+       when is_integer(a) and is_integer(b) do
+    enc_pairs = integer_encoding_pairs(a, b)
+
+    {torc, torc_seen} =
+      Enum.reduce(enc_pairs, {torc, torc_seen}, fn {_ea, eb}, {t, ts} ->
+        add_torc(t, ts, eb, max_torc)
+      end)
+
+    {cands, seen} =
+      Enum.reduce(enc_pairs, {cands, seen}, fn {ea, eb}, {c, s} ->
+        {c, s} = add_replacements(input, ea, eb, max_cands, max_bytes, c, s)
+        add_replacements(input, eb, ea, max_cands, max_bytes, c, s)
+      end)
+
+    {cands, seen, torc, torc_seen}
+  end
+
+  defp process_pair(
+         _input,
+         a,
+         b,
+         _max_cands,
+         max_torc,
+         _max_bytes,
+         {cands, seen, torc, torc_seen}
+       ) do
+    {torc, torc_seen} =
+      if is_binary(b), do: add_torc(torc, torc_seen, b, max_torc), else: {torc, torc_seen}
+
+    {torc, torc_seen} =
+      if is_binary(a), do: add_torc(torc, torc_seen, a, max_torc), else: {torc, torc_seen}
+
+    {cands, seen, torc, torc_seen}
+  end
+
+  defp add_replacements(_input, _needle, _repl, max_cands, _max_bytes, cands, seen)
+       when length(cands) >= max_cands do
+    {cands, seen}
+  end
+
+  defp add_replacements(_input, <<>>, _repl, _max_cands, _max_bytes, cands, seen) do
+    {cands, seen}
+  end
+
+  defp add_replacements(input, needle, repl, max_cands, max_bytes, cands, seen) do
+    nlen = byte_size(needle)
+
+    if nlen > byte_size(input) do
+      {cands, seen}
+    else
+      matches = :binary.matches(input, needle)
+
+      Enum.reduce_while(matches, {cands, seen}, fn {pos, len}, {c, s} ->
+        if length(c) >= max_cands do
+          {:halt, {c, s}}
+        else
+          <<pre::binary-size(^pos), _::binary-size(^len), post::binary>> = input
+          cand = <<pre::binary, repl::binary, post::binary>>
+
+          cand =
+            if byte_size(cand) > max_bytes, do: binary_part(cand, 0, max_bytes), else: cand
+
+          if MapSet.member?(s, cand) do
+            {:cont, {c, s}}
+          else
+            {:cont, {[cand | c], MapSet.put(s, cand)}}
+          end
+        end
+      end)
+    end
+  end
+
+  defp add_torc(torc, torc_seen, bin, max_torc)
+       when is_binary(bin) and byte_size(bin) in 1..@max_binary_len do
+    if length(torc) < max_torc and not MapSet.member?(torc_seen, bin) do
+      {[bin | torc], MapSet.put(torc_seen, bin)}
+    else
+      {torc, torc_seen}
+    end
+  end
+
+  defp add_torc(torc, torc_seen, _other, _max_torc), do: {torc, torc_seen}
+
+  # Ordered widest/most-specific first (ASCII, 64, 32, 16, 8) so specific matches
+  # are emitted before noisy single-byte matches.
+  defp integer_encoding_pairs(a, b) do
+    pairs = [{Integer.to_string(a), Integer.to_string(b)}]
+
+    pairs =
+      if fits_64?(a) and fits_64?(b) do
+        pairs ++
+          [
+            {<<band(a, 0xFFFFFFFFFFFFFFFF)::big-64>>, <<band(b, 0xFFFFFFFFFFFFFFFF)::big-64>>},
+            {<<band(a, 0xFFFFFFFFFFFFFFFF)::little-64>>,
+             <<band(b, 0xFFFFFFFFFFFFFFFF)::little-64>>}
+          ]
+      else
+        pairs
+      end
+
+    pairs =
+      if fits_32?(a) and fits_32?(b) do
+        pairs ++
+          [
+            {<<band(a, 0xFFFFFFFF)::big-32>>, <<band(b, 0xFFFFFFFF)::big-32>>},
+            {<<band(a, 0xFFFFFFFF)::little-32>>, <<band(b, 0xFFFFFFFF)::little-32>>}
+          ]
+      else
+        pairs
+      end
+
+    pairs =
+      if fits_16?(a) and fits_16?(b) do
+        pairs ++
+          [
+            {<<band(a, 0xFFFF)::big-16>>, <<band(b, 0xFFFF)::big-16>>},
+            {<<band(a, 0xFFFF)::little-16>>, <<band(b, 0xFFFF)::little-16>>}
+          ]
+      else
+        pairs
+      end
+
+    if fits_8?(a) and fits_8?(b) do
+      pairs ++ [{<<band(a, 0xFF)>>, <<band(b, 0xFF)>>}]
+    else
+      pairs
+    end
+  end
+
+  defp fits_8?(n), do: n >= -128 and n <= 0xFF
+  defp fits_16?(n), do: n >= -32_768 and n <= 0xFFFF
+  defp fits_32?(n), do: n >= -2_147_483_648 and n <= 0xFFFFFFFF
+  defp fits_64?(n), do: n >= -9_223_372_036_854_775_808 and n <= 0xFFFFFFFFFFFFFFFF
+end

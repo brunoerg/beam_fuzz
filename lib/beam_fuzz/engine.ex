@@ -14,7 +14,17 @@ defmodule BeamFuzz.Engine do
       worker processes share newly discovered coverage-increasing inputs.
   """
 
-  alias BeamFuzz.{Corpus, Coverage, Dictionary, Minimizer, Mutator, Oracle, Scheduler, Target}
+  alias BeamFuzz.{
+    CmpLog,
+    Corpus,
+    Coverage,
+    Dictionary,
+    Minimizer,
+    Mutator,
+    Oracle,
+    Scheduler,
+    Target
+  }
 
   @default_time_ms 5_000
   @default_max_corpus 512
@@ -25,6 +35,10 @@ defmodule BeamFuzz.Engine do
   @default_mutate_depth 5
   @default_max_persistent_dict 64
   @default_trim_max_steps 256
+  @default_cmplog_every 64
+  @default_cmplog_max_entries 256
+  @default_cmplog_max_candidates 128
+  @default_cmplog_max_torc 64
 
   @doc """
   Runs a fuzzing campaign across `targets` (a list of `BeamFuzz.Target` modules).
@@ -55,6 +69,14 @@ defmodule BeamFuzz.Engine do
     * `:trim_max_steps` — maximum executions per corpus trim pass (default `256`).
     * `:reduce_inputs` — replace existing fuzz-discovered corpus entries when a
       strictly smaller input hits the exact same feature set (default `true`).
+    * `:cmplog` — enable comparison-feedback instrumentation (RedQueen-lite +
+      TORC pool; default `false`).
+    * `:cmplog_every` — run the CmpLog stage on an entry's first pick and every
+      `N`th pick thereafter (default `64`).
+    * `:cmplog_max_entries` — max comparison pairs logged per stage execution
+      (default `256`).
+    * `:cmplog_max_candidates` — max input-to-state replacement candidates
+      evaluated per stage (default `128`).
     * `:worker_id` — optional worker identifier (used by `BeamFuzz.Pool` to prefix logs).
     * `:io` — print banner, status lines, and summary (default `true`).
 
@@ -90,12 +112,19 @@ defmodule BeamFuzz.Engine do
       trim_corpus?: Keyword.get(opts, :trim_corpus, true),
       trim_max_steps: Keyword.get(opts, :trim_max_steps, @default_trim_max_steps),
       reduce_inputs?: Keyword.get(opts, :reduce_inputs, true),
+      cmplog?: Keyword.get(opts, :cmplog, false),
+      cmplog_every: Keyword.get(opts, :cmplog_every, @default_cmplog_every),
+      cmplog_max_entries: Keyword.get(opts, :cmplog_max_entries, @default_cmplog_max_entries),
+      cmplog_max_candidates:
+        Keyword.get(opts, :cmplog_max_candidates, @default_cmplog_max_candidates),
+      cmplog_max_torc: Keyword.get(opts, :cmplog_max_torc, @default_cmplog_max_torc),
       worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
 
     all_mods = targets |> Enum.flat_map(&Target.modules/1) |> Enum.uniq()
-    Coverage.instrument!(all_mods)
+    if cfg.cmplog?, do: CmpLog.ensure_started()
+    Coverage.instrument!(all_mods, cmplog: cfg.cmplog?)
     Enum.each(targets, &Target.warmup/1)
 
     continuous? = cfg.time_ms == 0 and cfg.max_runs == 0
@@ -187,6 +216,10 @@ defmodule BeamFuzz.Engine do
       persistent_dict_queue: :queue.new(),
       persistent_dict_set: MapSet.new(),
       persistent_dict_tuple: {},
+      torc_dict_tuple: {},
+      cmplog_seen_ids: MapSet.new(),
+      cmplog_execs: 0,
+      cmplog_finds: 0,
       auto_dict_count: length(auto_dict),
       op_stats: %{},
       max_input_bytes: Target.max_input_bytes(target),
@@ -318,6 +351,15 @@ defmodule BeamFuzz.Engine do
             {state, base}
           end
 
+        state =
+          if cfg.cmplog? and not stop_for_crash?(state, cfg) and
+               not (cfg.max_runs > 0 and state.execs >= cfg.max_runs) and
+               should_run_cmplog?(state, parent_id, cfg) do
+            run_cmplog_stage(state, parent_id, base, cfg)
+          else
+            state
+          end
+
         if stop_for_crash?(state, cfg) or (cfg.max_runs > 0 and state.execs >= cfg.max_runs) do
           {state, rng}
         else
@@ -332,6 +374,7 @@ defmodule BeamFuzz.Engine do
                   dictionary: state.manual_dict_tuple,
                   auto_dictionary: state.auto_dict_tuple,
                   persistent_dictionary: state.persistent_dict_tuple,
+                  torc_dictionary: state.torc_dict_tuple,
                   max_bytes: state.max_input_bytes,
                   repair: state.repair,
                   repair_rate: state.repair_rate
@@ -364,6 +407,7 @@ defmodule BeamFuzz.Engine do
             dictionary: state.manual_dict_tuple,
             auto_dictionary: state.auto_dict_tuple,
             persistent_dictionary: state.persistent_dict_tuple,
+            torc_dictionary: state.torc_dict_tuple,
             max_bytes: state.max_input_bytes
           )
 
@@ -506,6 +550,78 @@ defmodule BeamFuzz.Engine do
           crashes: [crash | state.crashes],
           crash_sigs: MapSet.put(state.crash_sigs, sig)
       }
+    end
+  end
+
+  defp should_run_cmplog?(state, parent_id, cfg) do
+    if not MapSet.member?(state.cmplog_seen_ids, parent_id) do
+      true
+    else
+      picks = Map.get(state.scheduler.picks, parent_id, 0)
+      cfg.cmplog_every > 0 and picks > 0 and rem(picks, cfg.cmplog_every) == 0
+    end
+  end
+
+  defp run_cmplog_stage(state, parent_id, base, cfg) do
+    state = %{state | cmplog_seen_ids: MapSet.put(state.cmplog_seen_ids, parent_id)}
+
+    Coverage.reset(state.mods)
+
+    {oracle_res, pairs} =
+      CmpLog.with_enabled(cfg.cmplog_max_entries, fn ->
+        Oracle.check(state.target, base, check_atoms: cfg.check_atoms?)
+      end)
+
+    state =
+      case oracle_res do
+        :ok ->
+          %{state | execs: state.execs + 1, cmplog_execs: state.cmplog_execs + 1}
+
+        {:fail, reason} ->
+          state = record_crash(state, base, reason, cfg)
+          %{state | cmplog_execs: state.cmplog_execs + 1, cmplog_finds: state.cmplog_finds + 1}
+      end
+
+    if stop_for_crash?(state, cfg) or (cfg.max_runs > 0 and state.execs >= cfg.max_runs) do
+      state
+    else
+      {candidates, torc_tokens} =
+        CmpLog.generate_candidates(base, pairs,
+          max_candidates: cfg.cmplog_max_candidates,
+          max_torc: cfg.cmplog_max_torc,
+          max_bytes: state.max_input_bytes
+        )
+
+      state = %{state | torc_dict_tuple: List.to_tuple(torc_tokens)}
+
+      Enum.reduce_while(candidates, state, fn cand, st ->
+        cond do
+          stop_for_crash?(st, cfg) ->
+            {:halt, st}
+
+          cfg.max_runs > 0 and st.execs >= cfg.max_runs ->
+            {:halt, st}
+
+          true ->
+            crashes_before = length(st.crashes)
+            {st2, admitted?} = eval_input(st, cand, false, parent_id, cfg)
+            found? = admitted? or length(st2.crashes) > crashes_before
+
+            st2 = %{
+              st2
+              | cmplog_execs: st2.cmplog_execs + 1,
+                cmplog_finds: if(found?, do: st2.cmplog_finds + 1, else: st2.cmplog_finds)
+            }
+
+            st2 = maybe_periodic_tasks(st2, cfg)
+
+            if stop_for_crash?(st2, cfg) do
+              {:halt, st2}
+            else
+              {:cont, st2}
+            end
+        end
+      end)
     end
   end
 
@@ -854,6 +970,8 @@ defmodule BeamFuzz.Engine do
       dict_size: tuple_size(state.manual_dict_tuple) + tuple_size(state.auto_dict_tuple),
       persistent_dict_size: tuple_size(state.persistent_dict_tuple),
       op_stats: state.op_stats,
+      cmplog_execs: state.cmplog_execs,
+      cmplog_finds: state.cmplog_finds,
       saved_count: state.saved_count,
       synced_count: state.synced_count,
       crashes: Enum.reverse(state.crashes)

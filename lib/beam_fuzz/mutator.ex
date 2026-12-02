@@ -30,6 +30,7 @@ defmodule BeamFuzz.Mutator do
     * `:dict_manual` — inject token from `:dictionary` pool (zero-weighted when empty)
     * `:dict_auto` — inject token from `:auto_dictionary` pool (zero-weighted when empty)
     * `:dict_persistent` — inject token from `:persistent_dictionary` pool (zero-weighted when empty)
+    * `:dict_torc` — inject token from `:torc_dictionary` CmpLog/TORC pool (zero-weighted when empty)
   """
 
   import Bitwise
@@ -59,6 +60,7 @@ defmodule BeamFuzz.Mutator do
           | :dict_manual
           | :dict_auto
           | :dict_persistent
+          | :dict_torc
           | :seed_empty
 
   @arith_max 35
@@ -88,13 +90,15 @@ defmodule BeamFuzz.Mutator do
     {:splice, 1},
     {:dict_manual, 6},
     {:dict_auto, 6},
-    {:dict_persistent, 6}
+    {:dict_persistent, 6},
+    {:dict_torc, 6}
   ]
 
-  # Precompute cumulative tables for all 8 combinations of {manual?, auto?, persistent?}.
+  # Precompute cumulative tables for all 16 combinations of {manual?, auto?, persistent?, torc?}.
   @default_cum_tables (for m? <- [false, true],
                            a? <- [false, true],
                            p? <- [false, true],
+                           t? <- [false, true],
                            into: %{} do
                          {cum_rev, total} =
                            Enum.reduce(@default_op_weights, {[], 0}, fn {op, w}, {acc, sum} ->
@@ -103,6 +107,7 @@ defmodule BeamFuzz.Mutator do
                                  :dict_manual -> m?
                                  :dict_auto -> a?
                                  :dict_persistent -> p?
+                                 :dict_torc -> t?
                                  _ -> true
                                end
 
@@ -114,7 +119,7 @@ defmodule BeamFuzz.Mutator do
                              end
                            end)
 
-                         {{m?, a?, p?}, {cum_rev |> Enum.reverse() |> List.to_tuple(), total}}
+                         {{m?, a?, p?, t?}, {cum_rev |> Enum.reverse() |> List.to_tuple(), total}}
                        end)
 
   # AFL interesting values (merged with BeamFuzz boundary bytes).
@@ -259,14 +264,10 @@ defmodule BeamFuzz.Mutator do
   @spec mutate_one(binary(), :rand.state(), keyword()) ::
           {binary(), op(), binary() | nil, :rand.state()}
   def mutate_one(bin, rng, opts \\ []) when is_binary(bin) do
-    corpus = normalize_corpus(Keyword.get(opts, :corpus), bin)
-    dict_manual = normalize_dict(Keyword.get(opts, :dictionary))
-    dict_auto = normalize_dict(Keyword.get(opts, :auto_dictionary))
-    dict_persistent = normalize_dict(Keyword.get(opts, :persistent_dictionary))
-    max_bytes = Keyword.get(opts, :max_bytes, @default_max_bytes)
-    op_weights = Keyword.get(opts, :op_weights)
+    {corpus, dict_manual, dict_auto, dict_persistent, dict_torc, max_bytes, op_weights} =
+      parse_mutate_one_opts(opts, bin)
 
-    pools = {dict_manual, dict_auto, dict_persistent}
+    pools = {dict_manual, dict_auto, dict_persistent, dict_torc}
 
     {out, op, used_tok, rng2} =
       if bin == <<>> do
@@ -280,6 +281,38 @@ defmodule BeamFuzz.Mutator do
 
     {clamp_bytes(out, max_bytes), op, used_tok, rng2}
   end
+
+  defp parse_mutate_one_opts(opts, bin) do
+    do_parse_opts(opts, nil, {}, {}, {}, {}, @default_max_bytes, nil, bin)
+  end
+
+  defp do_parse_opts([], corpus, dm, da, dp, dt, max_b, op_w, bin) do
+    {normalize_corpus(corpus, bin), dm, da, dp, dt, max_b, op_w}
+  end
+
+  defp do_parse_opts([{:corpus, v} | rest], _c, dm, da, dp, dt, max_b, op_w, bin),
+    do: do_parse_opts(rest, v, dm, da, dp, dt, max_b, op_w, bin)
+
+  defp do_parse_opts([{:dictionary, v} | rest], c, _dm, da, dp, dt, max_b, op_w, bin),
+    do: do_parse_opts(rest, c, normalize_dict(v), da, dp, dt, max_b, op_w, bin)
+
+  defp do_parse_opts([{:auto_dictionary, v} | rest], c, dm, _da, dp, dt, max_b, op_w, bin),
+    do: do_parse_opts(rest, c, dm, normalize_dict(v), dp, dt, max_b, op_w, bin)
+
+  defp do_parse_opts([{:persistent_dictionary, v} | rest], c, dm, da, _dp, dt, max_b, op_w, bin),
+    do: do_parse_opts(rest, c, dm, da, normalize_dict(v), dt, max_b, op_w, bin)
+
+  defp do_parse_opts([{:torc_dictionary, v} | rest], c, dm, da, dp, _dt, max_b, op_w, bin),
+    do: do_parse_opts(rest, c, dm, da, dp, normalize_dict(v), max_b, op_w, bin)
+
+  defp do_parse_opts([{:max_bytes, v} | rest], c, dm, da, dp, dt, _max_b, op_w, bin),
+    do: do_parse_opts(rest, c, dm, da, dp, dt, v, op_w, bin)
+
+  defp do_parse_opts([{:op_weights, v} | rest], c, dm, da, dp, dt, max_b, _op_w, bin),
+    do: do_parse_opts(rest, c, dm, da, dp, dt, max_b, v, bin)
+
+  defp do_parse_opts([_ | rest], c, dm, da, dp, dt, max_b, op_w, bin),
+    do: do_parse_opts(rest, c, dm, da, dp, dt, max_b, op_w, bin)
 
   @doc """
   Applies `repair.(bin)` with probability `repair_rate` and clamps the result
@@ -359,8 +392,8 @@ defmodule BeamFuzz.Mutator do
   defp normalize_dict(list) when is_list(list), do: List.to_tuple(list)
   defp normalize_dict(_), do: {}
 
-  defp pick_op(nil, {dm, da, dp}, rng) do
-    key = {tuple_size(dm) > 0, tuple_size(da) > 0, tuple_size(dp) > 0}
+  defp pick_op(nil, {dm, da, dp, dt}, rng) do
+    key = {tuple_size(dm) > 0, tuple_size(da) > 0, tuple_size(dp) > 0, tuple_size(dt) > 0}
     {cum_table, total} = Map.fetch!(@default_cum_tables, key)
     {roll, rng2} = :rand.uniform_s(total, rng)
     {lookup_cum(cum_table, 0, roll), rng2}
@@ -373,7 +406,7 @@ defmodule BeamFuzz.Mutator do
     |> pick_op(pools, rng)
   end
 
-  defp pick_op(weights, {dm, da, dp} = pools, rng) when is_list(weights) do
+  defp pick_op(weights, {dm, da, dp, dt} = pools, rng) when is_list(weights) do
     {cum_rev, total} =
       Enum.reduce(weights, {[], 0}, fn
         {op, w}, {acc, sum} when is_integer(w) and w > 0 ->
@@ -383,6 +416,7 @@ defmodule BeamFuzz.Mutator do
               :dict -> tuple_size(dm) > 0
               :dict_auto -> tuple_size(da) > 0
               :dict_persistent -> tuple_size(dp) > 0
+              :dict_torc -> tuple_size(dt) > 0
               _ -> true
             end
 
@@ -418,13 +452,13 @@ defmodule BeamFuzz.Mutator do
 
   # --- Empty input seeding ---------------------------------------------------
 
-  defp mutate_empty(corpus, {dm, da, dp}, rng) do
+  defp mutate_empty(corpus, {dm, da, dp, dt}, rng) do
     {choice, rng} = rand_range(rng, 1, 3)
 
     case choice do
       1 ->
         non_empty =
-          [dm, da, dp]
+          [dm, da, dp, dt]
           |> Enum.filter(&(tuple_size(&1) > 0))
 
         case non_empty do
@@ -656,17 +690,21 @@ defmodule BeamFuzz.Mutator do
     {res, nil, rng}
   end
 
-  defp apply_op(dict_op, bin, _corpus, {dm, _da, _dp}, _max_bytes, rng)
+  defp apply_op(dict_op, bin, _corpus, {dm, _da, _dp, _dt}, _max_bytes, rng)
        when dict_op in [:dict_manual, :dict] do
     inject_dict_token(bin, dm, rng)
   end
 
-  defp apply_op(:dict_auto, bin, _corpus, {_dm, da, _dp}, _max_bytes, rng) do
+  defp apply_op(:dict_auto, bin, _corpus, {_dm, da, _dp, _dt}, _max_bytes, rng) do
     inject_dict_token(bin, da, rng)
   end
 
-  defp apply_op(:dict_persistent, bin, _corpus, {_dm, _da, dp}, _max_bytes, rng) do
+  defp apply_op(:dict_persistent, bin, _corpus, {_dm, _da, dp, _dt}, _max_bytes, rng) do
     inject_dict_token(bin, dp, rng)
+  end
+
+  defp apply_op(:dict_torc, bin, _corpus, {_dm, _da, _dp, dt}, _max_bytes, rng) do
+    inject_dict_token(bin, dt, rng)
   end
 
   # --- Operator implementations ----------------------------------------------
