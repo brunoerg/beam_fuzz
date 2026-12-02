@@ -16,9 +16,13 @@ defmodule BeamFuzz.CmpLog do
   @table :beam_fuzz_cmplog
   @owner_name :beam_fuzz_cmplog_owner
   @enabled_key {__MODULE__, :enabled?}
+  @vp_enabled_key {__MODULE__, :vp_enabled?}
+  @vp_bitmap_key {__MODULE__, :vp_bitmap}
   @counter_key {__MODULE__, :counter}
   @max_entries_key {__MODULE__, :max_entries}
 
+  @vp_words 128
+  @vp_bits @vp_words * 64
   @default_max_entries 256
   @default_max_candidates 128
   @default_max_torc 64
@@ -65,6 +69,18 @@ defmodule BeamFuzz.CmpLog do
       :persistent_term.put(@enabled_key, false)
     end
 
+    if :persistent_term.get(@vp_enabled_key, :unset) == :unset do
+      :persistent_term.put(@vp_enabled_key, false)
+    end
+
+    case :persistent_term.get(@vp_bitmap_key, nil) do
+      nil ->
+        :persistent_term.put(@vp_bitmap_key, :atomics.new(@vp_words, signed: false))
+
+      _ ->
+        :ok
+    end
+
     if :persistent_term.get(@max_entries_key, :unset) == :unset do
       :persistent_term.put(@max_entries_key, @default_max_entries)
     end
@@ -98,6 +114,113 @@ defmodule BeamFuzz.CmpLog do
     :persistent_term.put(@enabled_key, false)
     :ok
   end
+
+  @doc "Returns `true` if value-profile feedback recording is active."
+  @spec value_profile_enabled?() :: boolean()
+  def value_profile_enabled? do
+    :persistent_term.get(@vp_enabled_key, false)
+  end
+
+  @doc "Enables value-profile comparison-progress recording."
+  @spec enable_value_profile() :: :ok
+  def enable_value_profile do
+    ensure_started()
+    reset_value_profile()
+    :persistent_term.put(@vp_enabled_key, true)
+    :ok
+  end
+
+  @doc "Disables value-profile comparison-progress recording."
+  @spec disable_value_profile() :: :ok
+  def disable_value_profile do
+    :persistent_term.put(@vp_enabled_key, false)
+    :ok
+  end
+
+  @doc "Returns an empty global value-profile bitmap tuple (`128` 64-bit words)."
+  @spec new_vp_state() :: tuple()
+  def new_vp_state do
+    Tuple.duplicate(0, @vp_words)
+  end
+
+  @doc "Clears the per-execution value-profile atomic bitmap."
+  @spec reset_value_profile() :: :ok
+  def reset_value_profile do
+    case :persistent_term.get(@vp_bitmap_key, nil) do
+      nil ->
+        :ok
+
+      ref ->
+        clear_vp_words(ref, @vp_words)
+        :ok
+    end
+  end
+
+  @doc """
+  Drains the per-execution value-profile bitmap (resetting non-zero words to `0`)
+  and merges newly discovered bits into `global_vp`.
+
+  Returns `{new_vp?, updated_global_vp, added_count, hit_vp_features}`.
+  """
+  @spec drain_value_profile(tuple()) :: {boolean(), tuple(), non_neg_integer(), [tuple()]}
+  def drain_value_profile(global_vp) when is_tuple(global_vp) do
+    case :persistent_term.get(@vp_bitmap_key, nil) do
+      nil ->
+        {false, global_vp, 0, []}
+
+      ref ->
+        drain_vp_words(ref, 1, global_vp, false, 0, [])
+    end
+  end
+
+  defp clear_vp_words(_ref, 0), do: :ok
+
+  defp clear_vp_words(ref, idx) do
+    if :atomics.get(ref, idx) != 0 do
+      :atomics.put(ref, idx, 0)
+    end
+
+    clear_vp_words(ref, idx - 1)
+  end
+
+  defp drain_vp_words(_ref, idx, global_vp, new?, added, hits) when idx > @vp_words do
+    {new?, global_vp, added, hits}
+  end
+
+  defp drain_vp_words(ref, idx, global_vp, new?, added, hits) do
+    w = :atomics.get(ref, idx)
+
+    if w == 0 do
+      drain_vp_words(ref, idx + 1, global_vp, new?, added, hits)
+    else
+      :atomics.put(ref, idx, 0)
+      prev = elem(global_vp, idx - 1)
+      diff = w &&& bnot(prev)
+
+      if diff == 0 do
+        drain_vp_words(ref, idx + 1, global_vp, new?, added, hits)
+      else
+        global_vp2 = put_elem(global_vp, idx - 1, prev ||| diff)
+        {cnt, hits2} = collect_set_bits(diff, (idx - 1) * 64, 0, hits)
+        drain_vp_words(ref, idx + 1, global_vp2, true, added + cnt, hits2)
+      end
+    end
+  end
+
+  defp collect_set_bits(0, _base, cnt, acc), do: {cnt, acc}
+
+  defp collect_set_bits(mask, base, cnt, acc) do
+    # Extract lowest set bit via mask &&& -mask
+    lsb = mask &&& -mask
+    bit_pos = trailing_zeros(lsb)
+    collect_set_bits(bxor(mask, lsb), base, cnt + 1, [{:__vp__, base + bit_pos, 1} | acc])
+  end
+
+  defp trailing_zeros(1), do: 0
+  defp trailing_zeros(n), do: do_tz(n, 0)
+
+  defp do_tz(n, acc) when (n &&& 1) == 1, do: acc
+  defp do_tz(n, acc), do: do_tz(n >>> 1, acc + 1)
 
   @doc "Clears the CmpLog ETS table and resets the per-execution entry counter."
   @spec reset(pos_integer()) :: :ok
@@ -147,9 +270,17 @@ defmodule BeamFuzz.CmpLog do
 
   @doc "Instrumented comparison hook called by transformed BEAM modules."
   @spec cmp(atom(), term(), term()) :: boolean()
-  def cmp(op, a, b) do
+  def cmp(op, a, b), do: cmp(0, op, a, b)
+
+  @doc "Instrumented comparison hook with compile-time site ID."
+  @spec cmp(non_neg_integer(), atom(), term(), term()) :: boolean()
+  def cmp(site_id, op, a, b) do
     if :persistent_term.get(@enabled_key, false) do
       record_pair(a, b)
+    end
+
+    if :persistent_term.get(@vp_enabled_key, false) do
+      record_value_profile(site_id, a, b)
     end
 
     eval_cmp(op, a, b)
@@ -157,8 +288,15 @@ defmodule BeamFuzz.CmpLog do
 
   @doc "Instrumented `case` and function-head literal hook called by transformed BEAM modules."
   @spec log_case(term(), [binary() | integer()]) :: :ok
-  def log_case(subject, literals) when is_list(literals) do
-    if :persistent_term.get(@enabled_key, false) do
+  def log_case(subject, literals), do: log_case(0, subject, literals)
+
+  @doc "Instrumented `case` and function-head literal hook with compile-time site ID."
+  @spec log_case(non_neg_integer(), term(), [binary() | integer()]) :: :ok
+  def log_case(site_id, subject, literals) when is_list(literals) do
+    cmplog? = :persistent_term.get(@enabled_key, false)
+    vp? = :persistent_term.get(@vp_enabled_key, false)
+
+    if cmplog? or vp? do
       cond do
         is_binary(subject) ->
           subj_len = byte_size(subject)
@@ -167,7 +305,7 @@ defmodule BeamFuzz.CmpLog do
             lit when is_binary(lit) ->
               lit_len = byte_size(lit)
 
-              if lit_len in 1..@max_binary_len do
+              if cmplog? and lit_len in 1..@max_binary_len do
                 if subj_len > lit_len do
                   record_pair(binary_part(subject, 0, lit_len), lit)
                 end
@@ -177,14 +315,22 @@ defmodule BeamFuzz.CmpLog do
                 end
               end
 
+              if vp? and subj_len > 0 and lit_len > 0 do
+                record_value_profile(site_id, subject, lit)
+              end
+
             _ ->
               :ok
           end)
 
         is_integer(subject) ->
           Enum.each(literals, fn
-            lit when is_integer(lit) -> record_pair(subject, lit)
-            _ -> :ok
+            lit when is_integer(lit) ->
+              if cmplog?, do: record_pair(subject, lit)
+              if vp?, do: record_value_profile(site_id, subject, lit)
+
+            _ ->
+              :ok
           end)
 
         true ->
@@ -193,6 +339,77 @@ defmodule BeamFuzz.CmpLog do
     end
 
     :ok
+  end
+
+  defp record_value_profile(_site_id, a, b) when a === b, do: :ok
+
+  defp record_value_profile(site_id, a, b) when is_integer(a) and is_integer(b) do
+    diff = band(bxor(a, b), 0xFFFFFFFFFFFFFFFF)
+    matching_bits = 64 - popcount64(diff)
+    mark_vp_bit(site_id, matching_bits)
+  end
+
+  defp record_value_profile(site_id, a, b)
+       when is_binary(a) and is_binary(b) and byte_size(a) > 0 and byte_size(b) > 0 do
+    lcp = :binary.longest_common_prefix([a, b])
+
+    sub_bits =
+      if lcp < byte_size(a) and lcp < byte_size(b) do
+        8 - popcount8(bxor(:binary.at(a, lcp), :binary.at(b, lcp)))
+      else
+        0
+      end
+
+    progress = min(lcp, 64) * 9 + sub_bits
+    mark_vp_bit(site_id, progress)
+  end
+
+  defp record_value_profile(_site_id, _a, _b), do: :ok
+
+  defp mark_vp_bit(site_id, progress) do
+    case :persistent_term.get(@vp_bitmap_key, nil) do
+      nil ->
+        :ok
+
+      ref ->
+        bit_idx = band(site_id * 131 + progress, @vp_bits - 1)
+        word_idx = (bit_idx >>> 6) + 1
+        bit_mask = 1 <<< band(bit_idx, 63)
+        set_atomic_bit(ref, word_idx, bit_mask)
+    end
+  end
+
+  defp set_atomic_bit(ref, word_idx, bit_mask) do
+    cur = :atomics.get(ref, word_idx)
+
+    if (cur &&& bit_mask) == 0 do
+      case :atomics.compare_exchange(ref, word_idx, cur, cur ||| bit_mask) do
+        :ok -> :ok
+        _ -> set_atomic_bit(ref, word_idx, bit_mask)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp popcount8(x) do
+    (x &&& 1) +
+      (x >>> 1 &&& 1) +
+      (x >>> 2 &&& 1) +
+      (x >>> 3 &&& 1) +
+      (x >>> 4 &&& 1) +
+      (x >>> 5 &&& 1) +
+      (x >>> 6 &&& 1) +
+      (x >>> 7 &&& 1)
+  end
+
+  defp popcount64(0), do: 0
+
+  defp popcount64(x) do
+    x = x - (x >>> 1 &&& 0x5555555555555555)
+    x = (x &&& 0x3333333333333333) + (x >>> 2 &&& 0x3333333333333333)
+    x = x + (x >>> 4) &&& 0x0F0F0F0F0F0F0F0F
+    band(x * 0x0101010101010101, 0xFFFFFFFFFFFFFFFF) >>> 56
   end
 
   @doc "Instrumented remote-call hook called by transformed BEAM modules."
