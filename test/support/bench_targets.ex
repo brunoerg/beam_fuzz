@@ -90,6 +90,23 @@ defmodule BeamFuzz.Test.BenchParser do
       ArgumentError -> {:error, :invalid_etf}
     end
   end
+
+  # Padded repeated-zero input with runtime magic past cmplog_max_candidates (128).
+  # Exercises RedQueen colorization so repeated 0x00 bytes do not mask the true offset.
+  def decode_padded_magic(<<_pad::binary-size(160), magic::binary-size(4), _rest::binary>>) do
+    expected =
+      for x <- [11, 22, 33, 44], into: <<>> do
+        <<bxor(x * 13 + 7, 0x5A)>>
+      end
+
+    if magic == expected do
+      raise "padded runtime magic crash"
+    else
+      {:error, :bad_padded_magic}
+    end
+  end
+
+  def decode_padded_magic(_), do: {:error, :too_short}
 end
 
 defmodule BeamFuzz.Test.LengthConstCrashTarget do

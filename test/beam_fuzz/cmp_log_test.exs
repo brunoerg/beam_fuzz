@@ -9,8 +9,24 @@ defmodule BeamFuzz.CmpLogTest do
     BenchParser,
     CleanTarget,
     LengthConstCrashTarget,
+    MagicCrashTarget,
     RuntimeMagicCrashTarget
   }
+
+  defmodule PaddedZeroMagicTarget do
+    use BeamFuzz.Target,
+      name: "test_padded_zero_magic",
+      modules: [BenchParser],
+      invariants: [:no_crash],
+      auto_dictionary: false,
+      max_input_bytes: 256
+
+    @impl true
+    def seeds, do: [:binary.copy(<<0>>, 170)]
+
+    @impl true
+    def run(input), do: BenchParser.decode_padded_magic(input)
+  end
 
   defp compile_fixture(mod_name, transform?) do
     src = """
@@ -66,6 +82,13 @@ defmodule BeamFuzz.CmpLogTest do
           _ -> :other
         end
       end
+
+      def head_dispatch(<<"HDR", rest::binary>>), do: {:hdr, byte_size(rest)}
+      def head_dispatch(<<0xAA, 0xBB, _::binary>>), do: :aabb
+      def head_dispatch(_), do: :miss
+
+      def partial_head(1), do: :one
+      def partial_head(2), do: :two
     end
     """
 
@@ -112,6 +135,14 @@ defmodule BeamFuzz.CmpLogTest do
       assert orig.guarded(x) == inst.guarded(x)
       assert orig.case_lits(x) == inst.case_lits(x)
       assert orig.case_ints(x) == inst.case_ints(x)
+      assert orig.head_dispatch(x) == inst.head_dispatch(x)
+    end
+
+    assert orig.partial_head(1) == inst.partial_head(1)
+    assert orig.partial_head(2) == inst.partial_head(2)
+
+    assert_raise FunctionClauseError, fn ->
+      inst.partial_head(999)
     end
 
     map = %{"k1" => 1, "k2" => 2, 42 => :ok}
@@ -129,19 +160,22 @@ defmodule BeamFuzz.CmpLogTest do
     refute_received :left
     refute_received :right
 
-    # Verify CmpLog actually records pairs when enabled
+    # Verify CmpLog actually records pairs when enabled (including function-head literals)
     {_, pairs} =
       CmpLog.with_enabled(256, fn ->
         _ = inst.cmp_ops(123, 456)
         _ = inst.remote_calls("ABC", "k3", map, list)
         _ = inst.case_lits("ABC")
         _ = inst.case_ints(7)
+        _ = inst.head_dispatch("ZZZZZZ")
       end)
 
     assert {123, 456} in pairs
     assert {"ABC", "XYZ"} in pairs
     assert {"ABC", "MAGIC"} in pairs
     assert {7, 100} in pairs
+    assert {"ZZZ", "HDR"} in pairs
+    assert {"ZZ", <<0xAA, 0xBB>>} in pairs
   end
 
   test "CmpLog works across spawned processes, bounds entries, and disables after raise" do
@@ -270,5 +304,70 @@ defmodule BeamFuzz.CmpLogTest do
     # Re-instrumenting with cmplog: false removes CmpLog instrumentation
     assert :ok == Coverage.instrument!([BenchParser], cmplog: false)
     refute Coverage.cmplog_instrumented?(BenchParser)
+  end
+
+  test "CmpLog.colorize/5 preserves constrained bytes, randomizes unconstrained bytes, and is deterministic" do
+    input = <<"KEEP", 0, 0, 0, 0, 0, 0, 0, 0>>
+
+    eval_fun = fn cand, count ->
+      if binary_part(cand, 0, 4) == "KEEP" do
+        {:same_path, count + 1}
+      else
+        {:different_path, count + 1}
+      end
+    end
+
+    {c1, _rng1, steps1} =
+      CmpLog.colorize(input, Mutator.seed_rng(42), 0, eval_fun, max_steps: 32)
+
+    {c2, _rng2, steps2} =
+      CmpLog.colorize(input, Mutator.seed_rng(42), 0, eval_fun, max_steps: 32)
+
+    assert c1 == c2
+    assert steps1 == steps2
+    assert steps1 <= 32
+    assert binary_part(c1, 0, 4) == "KEEP"
+    tail = binary_part(c1, 4, 8)
+    refute tail == <<0, 0, 0, 0, 0, 0, 0, 0>>
+    # Every byte in the unconstrained tail changed from 0x00
+    assert Enum.all?(:binary.bin_to_list(tail), &(&1 != 0))
+  end
+
+  @tag :tmp_dir
+  test "colorization cracks a padded repeated-zero runtime magic target and function-head logging accelerates FUZZ",
+       %{tmp_dir: tmp_dir} do
+    # Offset 160 exceeds cmplog_max_candidates (128); colorization disambiguates the zeros immediately.
+    assert {:crashes, [padded_sum]} =
+             Engine.run([PaddedZeroMagicTarget],
+               cmplog: true,
+               cmplog_colorize: true,
+               max_runs: 1_000,
+               time_ms: 0,
+               seed: 1,
+               corpus_dir: Path.join(tmp_dir, "c_pad"),
+               crashes_dir: Path.join(tmp_dir, "cr_pad"),
+               status_interval_ms: 0,
+               io: false
+             )
+
+    assert [crash] = padded_sum.crashes
+    assert crash.execs_at_crash < 100
+
+    # Function-head + prefix-slice logging solves F -> FU -> FUZ -> FUZZ rapidly with cmplog: true
+    assert {:crashes, [magic_sum]} =
+             Engine.run([MagicCrashTarget],
+               cmplog: true,
+               max_runs: 1_000,
+               time_ms: 0,
+               seed: 1,
+               corpus_dir: Path.join(tmp_dir, "c_magic"),
+               crashes_dir: Path.join(tmp_dir, "cr_magic"),
+               status_interval_ms: 0,
+               io: false
+             )
+
+    assert [magic_crash] = magic_sum.crashes
+    assert magic_crash.input == "FUZZ"
+    assert magic_crash.execs_at_crash < 200
   end
 end

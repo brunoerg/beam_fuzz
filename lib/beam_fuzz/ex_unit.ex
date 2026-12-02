@@ -109,6 +109,9 @@ defmodule BeamFuzz.ExUnit do
           max_bytes = BeamFuzz.Target.max_input_bytes(@beam_fuzz_target)
           repair = BeamFuzz.Target.repair_fun(@beam_fuzz_target)
           repair_rate = BeamFuzz.Target.repair_rate(@beam_fuzz_target)
+          custom_mutate = BeamFuzz.Target.custom_mutate_fun(@beam_fuzz_target)
+          custom_rate = BeamFuzz.Target.custom_mutate_rate(@beam_fuzz_target)
+          crossover = BeamFuzz.Target.crossover_fun(@beam_fuzz_target)
 
           rng = BeamFuzz.Mutator.seed_rng(seed_int)
 
@@ -117,12 +120,15 @@ defmodule BeamFuzz.ExUnit do
             base = elem(corpus_tuple, idx - 1)
 
             {cand, r} =
-              BeamFuzz.Mutator.mutate(base, r,
+              BeamFuzz.ExUnit.mutate_candidate(base, r,
                 corpus: corpus_tuple,
                 dictionary: dict_tuple,
                 max_bytes: max_bytes,
                 repair: repair,
-                repair_rate: repair_rate
+                repair_rate: repair_rate,
+                custom_mutate: custom_mutate,
+                custom_mutate_rate: custom_rate,
+                crossover: crossover
               )
 
             assert :ok ==
@@ -135,6 +141,62 @@ defmodule BeamFuzz.ExUnit do
           end)
         end
       end
+    end
+  end
+
+  @doc false
+  @spec mutate_candidate(binary(), :rand.state(), keyword()) :: {binary(), :rand.state()}
+  def mutate_candidate(base, rng, opts) do
+    corpus = Keyword.fetch!(opts, :corpus)
+    dict = Keyword.fetch!(opts, :dictionary)
+    max_bytes = Keyword.fetch!(opts, :max_bytes)
+    repair = Keyword.get(opts, :repair)
+    repair_rate = Keyword.get(opts, :repair_rate, 0.25)
+    custom_mutate = Keyword.get(opts, :custom_mutate)
+    custom_rate = Keyword.get(opts, :custom_mutate_rate, 0.0)
+    crossover = Keyword.get(opts, :crossover)
+
+    use_custom? =
+      if custom_mutate != nil and custom_rate > 0.0 do
+        {roll, rng2} = :rand.uniform_s(rng)
+        {roll <= custom_rate, rng2}
+      else
+        {false, rng}
+      end
+
+    case use_custom? do
+      {true, rng2} ->
+        {do_xover?, rng2} =
+          if crossover != nil and tuple_size(corpus) >= 2 do
+            {xroll, r3} = BeamFuzz.Mutator.rand_range(rng2, 1, 5)
+            {xroll == 1, r3}
+          else
+            {false, rng2}
+          end
+
+        {cand, rng3} =
+          if do_xover? do
+            {cidx, r3} = BeamFuzz.Mutator.rand_range(rng2, 0, tuple_size(corpus) - 1)
+            {seed, r4} = :rand.uniform_s(0xFFFFFFFF, r3)
+            {crossover.(base, elem(corpus, cidx), seed), r4}
+          else
+            {seed, r3} = :rand.uniform_s(0xFFFFFFFF, rng2)
+            {custom_mutate.(base, seed, max_bytes), r3}
+          end
+
+        cand =
+          if byte_size(cand) > max_bytes, do: binary_part(cand, 0, max_bytes), else: cand
+
+        BeamFuzz.Mutator.maybe_repair(cand, repair, repair_rate, max_bytes, rng3)
+
+      {false, rng2} ->
+        BeamFuzz.Mutator.mutate(base, rng2,
+          corpus: corpus,
+          dictionary: dict,
+          max_bytes: max_bytes,
+          repair: repair,
+          repair_rate: repair_rate
+        )
     end
   end
 end
