@@ -12,11 +12,13 @@ defmodule BeamFuzz.CmpLog.Transform do
       `:erlang.binary_to_atom/2`, `:erlang.binary_to_existing_atom/2`,
       `String.starts_with?/2`, `String.ends_with?/2`, `String.contains?/2`) to
       log operands via `BeamFuzz.CmpLog.log_call/3` before calling the original.
-    * `case` expressions whose clause patterns contain binary or integer literals
-      to log `{subject, literals}` via `BeamFuzz.CmpLog.log_case/2`.
+    * `case` expressions and multi-clause function heads whose clause patterns
+      contain binary or integer literals to log `{subject, literals}` via
+      `BeamFuzz.CmpLog.log_case/2`.
   """
 
   @cmp_ops [:==, :"=:=", :"/=", :"=/=", :<, :>, :"=<", :>=]
+  @skip_head_functions [:__info__, :module_info, :behaviour_info]
 
   @hooked_calls MapSet.new([
                   {:binary, :match, 2},
@@ -46,10 +48,86 @@ defmodule BeamFuzz.CmpLog.Transform do
 
   defp transform_top_form({:function, anno, name, arity, clauses}, counter) do
     {clauses2, counter2} = transform_clauses(clauses, counter)
-    {{:function, anno, name, arity, clauses2}, counter2}
+
+    if arity > 0 and name not in @skip_head_functions do
+      pos_lits = extract_head_literals(clauses2, arity)
+
+      if pos_lits == [] do
+        {{:function, anno, name, arity, clauses2}, counter2}
+      else
+        wrap_function_heads(anno, name, arity, clauses2, pos_lits, counter2)
+      end
+    else
+      {{:function, anno, name, arity, clauses2}, counter2}
+    end
   end
 
   defp transform_top_form(other, counter), do: {other, counter}
+
+  defp wrap_function_heads(anno, name, arity, clauses, pos_lits, counter) do
+    gen_anno = :erl_anno.set_generated(true, anno)
+    line = :erl_anno.line(anno)
+
+    {arg_vars, counter} =
+      Enum.map_reduce(1..arity, counter, fn _, c -> fresh_var(gen_anno, c) end)
+
+    log_calls =
+      Enum.map(pos_lits, fn {arg_idx, lits} ->
+        arg_var = Enum.at(arg_vars, arg_idx)
+        lits_form = :erl_parse.abstract(lits, line: line)
+        remote_call(gen_anno, BeamFuzz.CmpLog, :log_case, [arg_var, lits_form])
+      end)
+
+    {subject, case_clauses} =
+      if arity == 1 do
+        {hd(arg_vars), clauses}
+      else
+        tupled =
+          Enum.map(clauses, fn {:clause, c_anno, pats, guards, body} ->
+            {:clause, c_anno, [{:tuple, c_anno, pats}], guards, body}
+          end)
+
+        {{:tuple, gen_anno, arg_vars}, tupled}
+      end
+
+    case_clauses =
+      if catch_all_clause?(List.last(clauses)) do
+        case_clauses
+      else
+        fallback_call =
+          remote_call(gen_anno, :erlang, :error, [
+            {:atom, gen_anno, :function_clause},
+            build_list_form(gen_anno, arg_vars)
+          ])
+
+        case_clauses ++ [{:clause, gen_anno, [{:var, gen_anno, :_}], [], [fallback_call]}]
+      end
+
+    wrapped_clause =
+      {:clause, gen_anno, arg_vars, [], log_calls ++ [{:case, gen_anno, subject, case_clauses}]}
+
+    {{:function, anno, name, arity, [wrapped_clause]}, counter}
+  end
+
+  defp extract_head_literals(clauses, arity) do
+    for arg_idx <- 0..(arity - 1) do
+      lits =
+        clauses
+        |> Enum.flat_map(fn {:clause, _, pats, _, _} ->
+          extract_pat_literals(Enum.at(pats, arg_idx))
+        end)
+        |> Enum.uniq()
+
+      {arg_idx, lits}
+    end
+    |> Enum.reject(fn {_idx, lits} -> lits == [] end)
+  end
+
+  defp catch_all_clause?({:clause, _, pats, [], _body}) do
+    Enum.all?(pats, &match?({:var, _, _}, &1))
+  end
+
+  defp catch_all_clause?(_), do: false
 
   defp transform_clauses(clauses, counter) do
     Enum.map_reduce(clauses, counter, fn {:clause, anno, pats, guards, body}, c ->
@@ -361,8 +439,8 @@ defmodule BeamFuzz.CmpLog.Transform do
 
   defp extract_pat_literals(_), do: []
 
-  defp bin_element_literal({:bin_element, _, {:string, _, chars}, :default, :default})
-       when is_list(chars) do
+  defp bin_element_literal({:bin_element, _, {:string, _, chars}, :default, types})
+       when is_list(chars) and (types == :default or is_list(types)) do
     try do
       {:ok, IO.iodata_to_binary(chars)}
     rescue
@@ -370,9 +448,13 @@ defmodule BeamFuzz.CmpLog.Transform do
     end
   end
 
-  defp bin_element_literal({:bin_element, _, {:integer, _, n}, :default, :default})
-       when is_integer(n) and n >= 0 and n <= 255 do
-    {:ok, <<n>>}
+  defp bin_element_literal({:bin_element, _, {:integer, _, n}, :default, types})
+       when is_integer(n) and n >= 0 and n <= 255 and (types == :default or is_list(types)) do
+    if is_list(types) and Enum.any?(types, &(&1 in [:utf8, :utf16, :utf32, :float])) do
+      :dynamic
+    else
+      {:ok, <<n>>}
+    end
   end
 
   defp bin_element_literal({:bin_element, _, {:integer, _, n}, {:integer, _, bits}, types})

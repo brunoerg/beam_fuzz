@@ -39,6 +39,7 @@ defmodule BeamFuzz.Engine do
   @default_cmplog_max_entries 256
   @default_cmplog_max_candidates 128
   @default_cmplog_max_torc 64
+  @default_cmplog_colorize_steps 32
   @default_adapt_every 50_000
 
   @doc """
@@ -78,6 +79,9 @@ defmodule BeamFuzz.Engine do
       (default `256`).
     * `:cmplog_max_candidates` — max input-to-state replacement candidates
       evaluated per stage (default `128`).
+    * `:cmplog_colorize` — run RedQueen binary-split colorization before CmpLog
+      tracing so unconstrained repeated bytes get unique values (default `true`).
+    * `:cmplog_colorize_steps` — maximum executions per colorization pass (default `32`).
     * `:adaptive_ops` — enable MOpt-lite adaptive operator weight updates from
       `op_stats` (default `false`).
     * `:adapt_every` — executions between adaptive operator weight updates when
@@ -123,6 +127,9 @@ defmodule BeamFuzz.Engine do
       cmplog_max_candidates:
         Keyword.get(opts, :cmplog_max_candidates, @default_cmplog_max_candidates),
       cmplog_max_torc: Keyword.get(opts, :cmplog_max_torc, @default_cmplog_max_torc),
+      cmplog_colorize?: Keyword.get(opts, :cmplog_colorize, true),
+      cmplog_colorize_steps:
+        Keyword.get(opts, :cmplog_colorize_steps, @default_cmplog_colorize_steps),
       adaptive_ops?: Keyword.get(opts, :adaptive_ops, false),
       adapt_every: Keyword.get(opts, :adapt_every, @default_adapt_every),
       worker_id: Keyword.get(opts, :worker_id),
@@ -363,13 +370,13 @@ defmodule BeamFuzz.Engine do
             {state, base}
           end
 
-        state =
+        {state, rng} =
           if cfg.cmplog? and not stop_for_crash?(state, cfg) and
                not (cfg.max_runs > 0 and state.execs >= cfg.max_runs) and
                should_run_cmplog?(state, parent_id, cfg) do
-            run_cmplog_stage(state, parent_id, base, cfg)
+            run_cmplog_stage(state, parent_id, base, rng, cfg)
           else
-            state
+            {state, rng}
           end
 
         if stop_for_crash?(state, cfg) or (cfg.max_runs > 0 and state.execs >= cfg.max_runs) do
@@ -658,39 +665,91 @@ defmodule BeamFuzz.Engine do
     end
   end
 
-  defp run_cmplog_stage(state, parent_id, base, cfg) do
+  defp run_cmplog_stage(state, parent_id, base, rng, cfg) do
     state = %{state | cmplog_seen_ids: MapSet.put(state.cmplog_seen_ids, parent_id)}
 
-    Coverage.reset(state.mods)
-
-    {oracle_res, pairs} =
-      CmpLog.with_enabled(cfg.cmplog_max_entries, fn ->
-        Oracle.check(state.target, base, check_atoms: cfg.check_atoms?)
-      end)
-
-    state =
-      case oracle_res do
-        :ok ->
-          %{state | execs: state.execs + 1, cmplog_execs: state.cmplog_execs + 1}
-
-        {:fail, reason} ->
-          state = record_crash(state, base, reason, cfg)
-          %{state | cmplog_execs: state.cmplog_execs + 1, cmplog_finds: state.cmplog_finds + 1}
-      end
+    {trace_input, rng, state} =
+      maybe_colorize_for_cmplog(state, parent_id, base, rng, cfg)
 
     if stop_for_crash?(state, cfg) or (cfg.max_runs > 0 and state.execs >= cfg.max_runs) do
-      state
+      {state, rng}
     else
-      {candidates, torc_tokens} =
-        CmpLog.generate_candidates(base, pairs,
-          max_candidates: cfg.cmplog_max_candidates,
-          max_torc: cfg.cmplog_max_torc,
-          max_bytes: state.max_input_bytes
-        )
+      Coverage.reset(state.mods)
 
-      state = %{state | torc_dict_tuple: List.to_tuple(torc_tokens)}
+      {oracle_res, pairs} =
+        CmpLog.with_enabled(cfg.cmplog_max_entries, fn ->
+          Oracle.check(state.target, trace_input, check_atoms: cfg.check_atoms?)
+        end)
 
-      Enum.reduce_while(candidates, state, fn cand, st ->
+      state =
+        case oracle_res do
+          :ok ->
+            %{state | execs: state.execs + 1, cmplog_execs: state.cmplog_execs + 1}
+
+          {:fail, reason} ->
+            state = record_crash(state, trace_input, reason, cfg)
+            %{state | cmplog_execs: state.cmplog_execs + 1, cmplog_finds: state.cmplog_finds + 1}
+        end
+
+      if stop_for_crash?(state, cfg) or (cfg.max_runs > 0 and state.execs >= cfg.max_runs) do
+        {state, rng}
+      else
+        {candidates, torc_tokens} =
+          CmpLog.generate_candidates(trace_input, pairs,
+            max_candidates: cfg.cmplog_max_candidates,
+            max_torc: cfg.cmplog_max_torc,
+            max_bytes: state.max_input_bytes
+          )
+
+        state = %{state | torc_dict_tuple: List.to_tuple(torc_tokens)}
+
+        state =
+          Enum.reduce_while(candidates, state, fn cand, st ->
+            cond do
+              stop_for_crash?(st, cfg) ->
+                {:halt, st}
+
+              cfg.max_runs > 0 and st.execs >= cfg.max_runs ->
+                {:halt, st}
+
+              true ->
+                crashes_before = length(st.crashes)
+                {st2, admitted?} = eval_input(st, cand, false, parent_id, cfg)
+                found? = admitted? or length(st2.crashes) > crashes_before
+
+                st2 = %{
+                  st2
+                  | cmplog_execs: st2.cmplog_execs + 1,
+                    cmplog_finds: if(found?, do: st2.cmplog_finds + 1, else: st2.cmplog_finds)
+                }
+
+                st2 = maybe_periodic_tasks(st2, cfg)
+
+                if stop_for_crash?(st2, cfg) do
+                  {:halt, st2}
+                else
+                  {:cont, st2}
+                end
+            end
+          end)
+
+        {state, rng}
+      end
+    end
+  end
+
+  defp maybe_colorize_for_cmplog(state, parent_id, base, rng, cfg) do
+    len = byte_size(base)
+
+    base_hash =
+      case Map.fetch(state.scheduler.entries, parent_id) do
+        {:ok, %{feature_hash: h}} when is_integer(h) -> h
+        _ -> nil
+      end
+
+    if cfg.cmplog_colorize? and cfg.cmplog_colorize_steps > 0 and len >= 4 and len <= 4_096 and
+         base_hash != nil do
+      eval_fun = fn cand, st ->
         cond do
           stop_for_crash?(st, cfg) ->
             {:halt, st}
@@ -699,25 +758,60 @@ defmodule BeamFuzz.Engine do
             {:halt, st}
 
           true ->
-            crashes_before = length(st.crashes)
-            {st2, admitted?} = eval_input(st, cand, false, parent_id, cfg)
-            found? = admitted? or length(st2.crashes) > crashes_before
+            Coverage.reset(st.mods)
 
-            st2 = %{
-              st2
-              | cmplog_execs: st2.cmplog_execs + 1,
-                cmplog_finds: if(found?, do: st2.cmplog_finds + 1, else: st2.cmplog_finds)
-            }
+            case Oracle.check(st.target, cand, check_atoms: cfg.check_atoms?) do
+              :ok ->
+                {nl?, nf?, lines_hit, cov_buckets, features, cand_hash} =
+                  Coverage.update_features_with_hash(
+                    st.mods,
+                    st.lines_hit,
+                    st.cov_buckets,
+                    st.features
+                  )
 
-            st2 = maybe_periodic_tasks(st2, cfg)
+                st = %{
+                  st
+                  | execs: st.execs + 1,
+                    cmplog_execs: st.cmplog_execs + 1,
+                    lines_hit: lines_hit,
+                    cov_buckets: cov_buckets,
+                    features: features
+                }
 
-            if stop_for_crash?(st2, cfg) do
-              {:halt, st2}
-            else
-              {:cont, st2}
+                st =
+                  if nl? or nf? do
+                    hit_features = Coverage.hit_features(st.mods)
+
+                    st
+                    |> add_to_corpus(cand, hit_features, cand_hash, nl?, nf?, false, cfg)
+                    |> Map.update!(:cmplog_finds, &(&1 + 1))
+                  else
+                    st
+                  end
+
+                if cand_hash == base_hash do
+                  {:same_path, st}
+                else
+                  {:different_path, st}
+                end
+
+              {:fail, reason} ->
+                st = record_crash(st, cand, reason, cfg)
+                st = %{st | cmplog_execs: st.cmplog_execs + 1, cmplog_finds: st.cmplog_finds + 1}
+
+                if stop_for_crash?(st, cfg) do
+                  {:halt, st}
+                else
+                  {:different_path, st}
+                end
             end
         end
-      end)
+      end
+
+      CmpLog.colorize(base, rng, state, eval_fun, max_steps: cfg.cmplog_colorize_steps)
+    else
+      {base, rng, state}
     end
   end
 

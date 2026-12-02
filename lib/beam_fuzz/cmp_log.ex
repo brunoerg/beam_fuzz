@@ -155,14 +155,40 @@ defmodule BeamFuzz.CmpLog do
     eval_cmp(op, a, b)
   end
 
-  @doc "Instrumented `case` literal hook called by transformed BEAM modules."
+  @doc "Instrumented `case` and function-head literal hook called by transformed BEAM modules."
   @spec log_case(term(), [binary() | integer()]) :: :ok
   def log_case(subject, literals) when is_list(literals) do
     if :persistent_term.get(@enabled_key, false) do
-      if interesting_operand?(subject) do
-        Enum.each(literals, fn lit ->
-          record_pair(subject, lit)
-        end)
+      cond do
+        is_binary(subject) ->
+          subj_len = byte_size(subject)
+
+          Enum.each(literals, fn
+            lit when is_binary(lit) ->
+              lit_len = byte_size(lit)
+
+              if lit_len in 1..@max_binary_len do
+                if subj_len > lit_len do
+                  record_pair(binary_part(subject, 0, lit_len), lit)
+                end
+
+                if subj_len in 0..@max_binary_len do
+                  record_pair(subject, lit)
+                end
+              end
+
+            _ ->
+              :ok
+          end)
+
+        is_integer(subject) ->
+          Enum.each(literals, fn
+            lit when is_integer(lit) -> record_pair(subject, lit)
+            _ -> :ok
+          end)
+
+        true ->
+          :ok
       end
     end
 
@@ -255,17 +281,27 @@ defmodule BeamFuzz.CmpLog do
 
   defp record_pair(a, b) when a === b, do: :ok
 
+  defp record_pair(<<>>, b) when is_binary(b) and byte_size(b) in 1..@max_binary_len do
+    insert_pair(<<>>, b)
+  end
+
   defp record_pair(a, b) do
     if interesting_operand?(a) or interesting_operand?(b) do
       if valid_side?(a) and valid_side?(b) do
-        counter = :persistent_term.get(@counter_key, nil)
-        max_entries = :persistent_term.get(@max_entries_key, @default_max_entries)
-
-        if counter != nil and :counters.get(counter, 1) < max_entries do
-          :counters.add(counter, 1, 1)
-          :ets.insert(@table, {:cmp, a, b})
-        end
+        insert_pair(a, b)
       end
+    end
+
+    :ok
+  end
+
+  defp insert_pair(a, b) do
+    counter = :persistent_term.get(@counter_key, nil)
+    max_entries = :persistent_term.get(@max_entries_key, @default_max_entries)
+
+    if counter != nil and :counters.get(counter, 1) < max_entries do
+      :counters.add(counter, 1, 1)
+      :ets.insert(@table, {:cmp, a, b})
     end
 
     :ok
@@ -306,6 +342,35 @@ defmodule BeamFuzz.CmpLog do
       end)
 
     {Enum.reverse(cands_rev), Enum.reverse(torc_rev)}
+  end
+
+  defp process_pair(
+         input,
+         <<>>,
+         b,
+         max_cands,
+         max_torc,
+         max_bytes,
+         {cands, seen, torc, torc_seen}
+       )
+       when is_binary(b) and byte_size(b) > 0 do
+    {torc, torc_seen} = add_torc(torc, torc_seen, b, max_torc)
+
+    {cands, seen} =
+      if length(cands) < max_cands do
+        cand = <<input::binary, b::binary>>
+        cand = if byte_size(cand) > max_bytes, do: binary_part(cand, 0, max_bytes), else: cand
+
+        if MapSet.member?(seen, cand) do
+          {cands, seen}
+        else
+          {[cand | cands], MapSet.put(seen, cand)}
+        end
+      else
+        {cands, seen}
+      end
+
+    {cands, seen, torc, torc_seen}
   end
 
   defp process_pair(
@@ -472,4 +537,95 @@ defmodule BeamFuzz.CmpLog do
   defp fits_16?(n), do: n >= -32_768 and n <= 0xFFFF
   defp fits_32?(n), do: n >= -2_147_483_648 and n <= 0xFFFFFFFF
   defp fits_64?(n), do: n >= -9_223_372_036_854_775_808 and n <= 0xFFFFFFFFFFFFFFFF
+
+  # --- RedQueen colorization -------------------------------------------------
+
+  @default_colorize_steps 32
+
+  @doc """
+  RedQueen-style binary-split colorization.
+
+  Replaces unconstrained byte ranges of `input` with high-entropy deterministic
+  random bytes (each byte guaranteed to differ from the original) while
+  preserving the execution path as checked by `eval_fun.(candidate, acc)`.
+
+  `eval_fun.(candidate, acc)` must return:
+    * `{:same_path, acc2}` — candidate stayed on the same coverage path; accept it.
+    * `{:different_path, acc2}` — candidate diverged; split the range and retry halves.
+    * `{:halt, acc2}` — stop colorization immediately (e.g. crash or budget hit).
+
+  Returns `{colored_bin, rng2, acc2}`.
+  """
+  @spec colorize(
+          binary(),
+          :rand.state(),
+          acc,
+          (binary(), acc -> {:same_path | :different_path | :halt, acc}),
+          keyword()
+        ) :: {binary(), :rand.state(), acc}
+        when acc: var
+  def colorize(input, rng, acc, eval_fun, opts \\ [])
+      when is_binary(input) and is_function(eval_fun, 2) do
+    max_steps = Keyword.get(opts, :max_steps, @default_colorize_steps)
+    len = byte_size(input)
+
+    if len == 0 or max_steps <= 0 do
+      {input, rng, acc}
+    else
+      {noise, rng2} = xor_noise_binary(input, rng)
+      queue = :queue.from_list([{0, len}])
+      {colored, acc2} = colorize_loop(queue, input, noise, acc, eval_fun, max_steps)
+      {colored, rng2, acc2}
+    end
+  end
+
+  defp colorize_loop(_queue, cur, _noise, acc, _eval_fun, steps) when steps <= 0 do
+    {cur, acc}
+  end
+
+  defp colorize_loop(queue, cur, noise, acc, eval_fun, steps) do
+    case :queue.out(queue) do
+      {:empty, _} ->
+        {cur, acc}
+
+      {{:value, {offset, len}}, rest_q} ->
+        <<pre::binary-size(^offset), _::binary-size(^len), post::binary>> = cur
+        patch = binary_part(noise, offset, len)
+        cand = <<pre::binary, patch::binary, post::binary>>
+
+        case eval_fun.(cand, acc) do
+          {:halt, acc2} ->
+            {cur, acc2}
+
+          {:same_path, acc2} ->
+            colorize_loop(rest_q, cand, noise, acc2, eval_fun, steps - 1)
+
+          {:different_path, acc2} ->
+            next_q =
+              if len > 1 do
+                mid = div(len, 2)
+                rest_q = :queue.in({offset, mid}, rest_q)
+                :queue.in({offset + mid, len - mid}, rest_q)
+              else
+                rest_q
+              end
+
+            colorize_loop(next_q, cur, noise, acc2, eval_fun, steps - 1)
+        end
+    end
+  end
+
+  defp xor_noise_binary(input, rng) do
+    do_xor_noise(input, rng, [])
+  end
+
+  defp do_xor_noise(<<>>, rng, acc) do
+    {:erlang.list_to_binary(Enum.reverse(acc)), rng}
+  end
+
+  defp do_xor_noise(<<b, rest::binary>>, rng, acc) do
+    # 1..255 guarantees bxor(b, delta) != b while spanning all other 255 byte values.
+    {delta, rng2} = :rand.uniform_s(255, rng)
+    do_xor_noise(rest, rng2, [bxor(b, delta) | acc])
+  end
 end
