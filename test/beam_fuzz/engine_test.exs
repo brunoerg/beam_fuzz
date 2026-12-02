@@ -30,6 +30,8 @@ defmodule BeamFuzz.EngineTest do
     assert summary.features >= summary.lines_hit
     assert summary.corpus_size > 0
     assert summary.corpus_bytes > 0
+    assert is_map(summary.op_stats) and map_size(summary.op_stats) > 0
+    assert is_integer(summary.persistent_dict_size)
     assert summary.saved_count > 0
     assert length(Corpus.load(corpus_dir, CleanTarget)) == summary.saved_count
   end

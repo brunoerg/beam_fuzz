@@ -23,6 +23,7 @@ defmodule BeamFuzz.Engine do
   @default_slice_ms 5_000
   @default_sync_interval_ms 2_000
   @default_mutate_depth 5
+  @default_max_persistent_dict 64
 
   @doc """
   Runs a fuzzing campaign across `targets` (a list of `BeamFuzz.Target` modules).
@@ -79,6 +80,7 @@ defmodule BeamFuzz.Engine do
       auto_dictionary?: Keyword.get(opts, :auto_dictionary, true),
       exec_each_step?: Keyword.get(opts, :exec_each_step, true),
       mutate_depth: Keyword.get(opts, :mutate_depth, @default_mutate_depth),
+      max_persistent_dict: Keyword.get(opts, :max_persistent_dict, @default_max_persistent_dict),
       worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
@@ -158,23 +160,26 @@ defmodule BeamFuzz.Engine do
     total_lines = Coverage.total_lines(mods)
     now = System.monotonic_time(:millisecond)
 
-    manual_dict = Target.dictionary(target)
+    manual_dict = Target.dictionary(target) |> Enum.uniq()
 
     auto_dict =
       if cfg.auto_dictionary? and Target.auto_dictionary?(target) do
-        Dictionary.extract(mods)
+        Dictionary.extract(mods) |> Enum.uniq()
       else
         []
       end
-
-    merged_dict = Enum.uniq(manual_dict ++ auto_dict)
 
     state = %{
       target: target,
       target_name: target_name,
       mods: mods,
-      dict_tuple: List.to_tuple(merged_dict),
+      manual_dict_tuple: List.to_tuple(manual_dict),
+      auto_dict_tuple: List.to_tuple(auto_dict),
+      persistent_dict_queue: :queue.new(),
+      persistent_dict_set: MapSet.new(),
+      persistent_dict_tuple: {},
       auto_dict_count: length(auto_dict),
+      op_stats: %{},
       max_input_bytes: Target.max_input_bytes(target),
       repair: Target.repair_fun(target),
       repair_rate: Target.repair_rate(target),
@@ -208,7 +213,8 @@ defmodule BeamFuzz.Engine do
         if stop_for_crash?(acc, cfg) do
           acc
         else
-          eval_input(acc, input, true, nil, cfg)
+          {acc2, _admitted?} = eval_input(acc, input, true, nil, cfg)
+          acc2
         end
       end)
 
@@ -299,18 +305,20 @@ defmodule BeamFuzz.Engine do
         {state, rng} =
           if cfg.exec_each_step? do
             {depth, rng} = Mutator.rand_range(rng, 1, cfg.mutate_depth)
-            exec_step_chain(depth, base, parent_id, state, rng, cfg)
+            exec_step_chain(depth, base, parent_id, [], state, rng, cfg)
           else
             {cand, rng} =
               Mutator.mutate(base, rng,
                 corpus: state.scheduler.corpus_tuple,
-                dictionary: state.dict_tuple,
+                dictionary: state.manual_dict_tuple,
+                auto_dictionary: state.auto_dict_tuple,
+                persistent_dictionary: state.persistent_dict_tuple,
                 max_bytes: state.max_input_bytes,
                 repair: state.repair,
                 repair_rate: state.repair_rate
               )
 
-            state = eval_input(state, cand, false, parent_id, cfg)
+            {state, _admitted?} = eval_input(state, cand, false, parent_id, cfg)
             state = maybe_periodic_tasks(state, cfg)
             {state, rng}
           end
@@ -319,9 +327,9 @@ defmodule BeamFuzz.Engine do
     end
   end
 
-  defp exec_step_chain(0, _cur, _parent_id, state, rng, _cfg), do: {state, rng}
+  defp exec_step_chain(0, _cur, _parent_id, _used_tokens, state, rng, _cfg), do: {state, rng}
 
-  defp exec_step_chain(steps_left, cur, parent_id, state, rng, cfg) do
+  defp exec_step_chain(steps_left, cur, parent_id, used_tokens, state, rng, cfg) do
     cond do
       stop_for_crash?(state, cfg) ->
         {state, rng}
@@ -330,19 +338,35 @@ defmodule BeamFuzz.Engine do
         {state, rng}
 
       true ->
-        {cand, _op, rng} =
+        {cand, op, used_tok, rng} =
           Mutator.mutate_one(cur, rng,
             corpus: state.scheduler.corpus_tuple,
-            dictionary: state.dict_tuple,
+            dictionary: state.manual_dict_tuple,
+            auto_dictionary: state.auto_dict_tuple,
+            persistent_dictionary: state.persistent_dict_tuple,
             max_bytes: state.max_input_bytes
           )
+
+        used_tokens =
+          if is_binary(used_tok) and byte_size(used_tok) > 0,
+            do: [used_tok | used_tokens],
+            else: used_tokens
 
         {eval_cand, rng} =
           Mutator.maybe_repair(cand, state.repair, state.repair_rate, state.max_input_bytes, rng)
 
-        state = eval_input(state, eval_cand, false, parent_id, cfg)
+        {state, admitted?} = eval_input(state, eval_cand, false, parent_id, cfg)
+        state = record_op_stat(state, op, admitted?)
+
+        state =
+          if admitted? and used_tokens != [] do
+            promote_persistent_tokens(state, Enum.reverse(used_tokens), cfg.max_persistent_dict)
+          else
+            state
+          end
+
         state = maybe_periodic_tasks(state, cfg)
-        exec_step_chain(steps_left - 1, cand, parent_id, state, rng, cfg)
+        exec_step_chain(steps_left - 1, cand, parent_id, used_tokens, state, rng, cfg)
     end
   end
 
@@ -370,14 +394,15 @@ defmodule BeamFuzz.Engine do
           }
 
           hit_features = Coverage.hit_features(state.mods)
-          add_to_corpus(state, input, hit_features, new_line?, new_ft?, seed?, cfg)
+          state = add_to_corpus(state, input, hit_features, new_line?, new_ft?, seed?, cfg)
+          {state, (new_line? or new_ft?) and not seed?}
         else
           scheduler =
             if parent_id != nil,
               do: Scheduler.record(state.scheduler, parent_id, :nothing),
               else: state.scheduler
 
-          %{state | execs: state.execs + 1, scheduler: scheduler}
+          {%{state | execs: state.execs + 1, scheduler: scheduler}, false}
         end
 
       {:fail, reason} ->
@@ -385,7 +410,7 @@ defmodule BeamFuzz.Engine do
         sig = crash_signature(reason)
 
         if MapSet.member?(state.crash_sigs, sig) do
-          %{state | execs: state.execs + 1}
+          {%{state | execs: state.execs + 1}, false}
         else
           minimized =
             Minimizer.minimize(input, fn cand ->
@@ -421,13 +446,62 @@ defmodule BeamFuzz.Engine do
             execs_at_crash: state.execs + 1
           }
 
-          %{
-            state
-            | execs: state.execs + 1,
-              crashes: [crash | state.crashes],
-              crash_sigs: MapSet.put(state.crash_sigs, sig)
-          }
+          {%{
+             state
+             | execs: state.execs + 1,
+               crashes: [crash | state.crashes],
+               crash_sigs: MapSet.put(state.crash_sigs, sig)
+           }, false}
         end
+    end
+  end
+
+  defp record_op_stat(state, op, admitted?) do
+    op_stats =
+      case state.op_stats do
+        %{^op => {uses, finds}} ->
+          %{state.op_stats | op => {uses + 1, if(admitted?, do: finds + 1, else: finds)}}
+
+        _ ->
+          Map.put(state.op_stats, op, {1, if(admitted?, do: 1, else: 0)})
+      end
+
+    %{state | op_stats: op_stats}
+  end
+
+  defp promote_persistent_tokens(state, _tokens, max_size) when max_size <= 0, do: state
+
+  defp promote_persistent_tokens(state, tokens, max_size) do
+    {q, set, changed?} =
+      Enum.reduce(
+        tokens,
+        {state.persistent_dict_queue, state.persistent_dict_set, false},
+        fn tok, {q, set, ch} ->
+          if MapSet.member?(set, tok) do
+            {q, set, ch}
+          else
+            {q, set} =
+              if MapSet.size(set) >= max_size do
+                {{:value, oldest}, q2} = :queue.out(q)
+                {q2, MapSet.delete(set, oldest)}
+              else
+                {q, set}
+              end
+
+            {:queue.in(tok, q), MapSet.put(set, tok), true}
+          end
+        end
+      )
+
+    if changed? do
+      %{
+        state
+        | persistent_dict_queue: q,
+          persistent_dict_set: set,
+          persistent_dict_tuple: q |> :queue.to_list() |> List.to_tuple()
+      }
+    else
+      state
     end
   end
 
@@ -502,7 +576,7 @@ defmodule BeamFuzz.Engine do
                       if Scheduler.member?(acc.scheduler, h) do
                         acc
                       else
-                        acc = eval_input(acc, bin, true, nil, cfg)
+                        {acc, _admitted?} = eval_input(acc, bin, true, nil, cfg)
                         %{acc | synced_count: acc.synced_count + 1}
                       end
 
@@ -565,6 +639,7 @@ defmodule BeamFuzz.Engine do
         "cov=#{hit}/#{state.total_lines} (#{pct}%)  " <>
         "ft=#{state.features}  " <>
         "corpus=#{Scheduler.size(state.scheduler)}  " <>
+        "pdict=#{tuple_size(state.persistent_dict_tuple)}  " <>
         "saved=#{state.saved_count}  " <>
         "crashes=#{length(state.crashes)}"
     )
@@ -590,7 +665,9 @@ defmodule BeamFuzz.Engine do
         if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),
       corpus_size: Scheduler.size(state.scheduler),
       corpus_bytes: Scheduler.total_bytes(state.scheduler),
-      dict_size: tuple_size(state.dict_tuple),
+      dict_size: tuple_size(state.manual_dict_tuple) + tuple_size(state.auto_dict_tuple),
+      persistent_dict_size: tuple_size(state.persistent_dict_tuple),
+      op_stats: state.op_stats,
       saved_count: state.saved_count,
       synced_count: state.synced_count,
       crashes: Enum.reverse(state.crashes)
