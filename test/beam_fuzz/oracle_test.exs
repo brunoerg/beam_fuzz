@@ -112,4 +112,119 @@ defmodule BeamFuzz.OracleTest do
     assert length(c1) > 1
     assert Oracle.deterministic_chunks(<<>>) == [<<>>]
   end
+
+  test "no_process_leak catches orphaned processes and passes when cleaned up" do
+    parent = self()
+
+    assert {:fail, {:process_leak, delta}} =
+             Oracle.check(
+               fn _ ->
+                 pid =
+                   spawn(fn ->
+                     receive do
+                       :stop -> :ok
+                     end
+                   end)
+
+                 send(parent, {:leaked_pid, pid})
+                 :ok
+               end,
+               <<>>,
+               invariants: [:no_crash, :no_process_leak]
+             )
+
+    assert delta >= 1
+
+    assert_receive {:leaked_pid, pid}
+    send(pid, :stop)
+    Process.sleep(10)
+
+    assert :ok ==
+             Oracle.check(
+               fn _ -> :ok end,
+               <<>>,
+               invariants: [:no_crash, :no_process_leak]
+             )
+  end
+
+  test "no_ets_leak catches leaked ETS tables and passes when deleted" do
+    parent = self()
+
+    assert {:fail, {:ets_leak, delta}} =
+             Oracle.check(
+               fn _ ->
+                 tid = :ets.new(:leaked_test_table, [:set, :private])
+                 send(parent, {:leaked_tid, tid})
+                 :ok
+               end,
+               <<>>,
+               invariants: [:no_crash, :no_ets_leak]
+             )
+
+    assert delta >= 1
+    assert_receive {:leaked_tid, tid}
+    :ets.delete(tid)
+
+    assert :ok ==
+             Oracle.check(
+               fn _ ->
+                 tid = :ets.new(:clean_test_table, [:set, :private])
+                 :ets.delete(tid)
+                 :ok
+               end,
+               <<>>,
+               invariants: [:no_crash, :no_ets_leak]
+             )
+  end
+
+  test "no_port_leak catches unclosed ports and passes when closed" do
+    parent = self()
+    {:ok, sock} = :gen_udp.open(0)
+    :gen_udp.close(sock)
+
+    assert {:fail, {:port_leak, delta}} =
+             Oracle.check(
+               fn _ ->
+                 {:ok, s} = :gen_udp.open(0)
+                 send(parent, {:leaked_sock, s})
+                 :ok
+               end,
+               <<>>,
+               invariants: [:no_crash, :no_port_leak]
+             )
+
+    assert delta >= 1
+    assert_receive {:leaked_sock, s}
+    :gen_udp.close(s)
+
+    assert :ok ==
+             Oracle.check(
+               fn _ ->
+                 {:ok, s} = :gen_udp.open(0)
+                 :gen_udp.close(s)
+                 :ok
+               end,
+               <<>>,
+               invariants: [:no_crash, :no_port_leak]
+             )
+  end
+
+  test "check_resources: false skips VM-global resource leak checks" do
+    parent = self()
+
+    assert :ok ==
+             Oracle.check(
+               fn _ ->
+                 tid = :ets.new(:ignored_leak, [:set, :private])
+                 send(parent, {:ignored_tid, tid})
+                 :ok
+               end,
+               <<>>,
+               invariants: [:no_crash, :no_ets_leak],
+               check_resources: false
+             )
+
+    assert_receive {:ignored_tid, tid}
+    :ets.delete(tid)
+  end
 end
