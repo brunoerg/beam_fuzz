@@ -148,4 +148,36 @@ defmodule BeamFuzz.EngineTest do
 
     assert run.(1) == run.(2)
   end
+
+  @tag :tmp_dir
+  test "len_control ramps effective_max_bytes upward deterministically from 64B toward max_input_bytes",
+       %{tmp_dir: tmp_dir} do
+    {:ok, [short_run]} =
+      Engine.run([CleanTarget],
+        max_runs: 100,
+        time_ms: 0,
+        seed: 11,
+        len_control: 100,
+        corpus_dir: Path.join(tmp_dir, "c_s"),
+        crashes_dir: Path.join(tmp_dir, "cr_s"),
+        status_interval_ms: 0,
+        io: false
+      )
+
+    {:ok, [long_run]} =
+      Engine.run([CleanTarget],
+        max_runs: 3_000,
+        time_ms: 0,
+        seed: 11,
+        len_control: 20,
+        corpus_dir: Path.join(tmp_dir, "c_l"),
+        crashes_dir: Path.join(tmp_dir, "cr_l"),
+        status_interval_ms: 0,
+        io: false
+      )
+
+    assert short_run.effective_max_bytes == 64
+    assert long_run.effective_max_bytes > 64
+    assert long_run.effective_max_bytes <= 1_024
+  end
 end

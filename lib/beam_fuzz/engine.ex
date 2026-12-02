@@ -91,6 +91,9 @@ defmodule BeamFuzz.Engine do
       `op_stats` (default `false`).
     * `:adapt_every` — executions between adaptive operator weight updates when
       `:adaptive_ops` is enabled (default `50_000`).
+    * `:len_control` — libFuzzer-style incremental length control factor (`0` =
+      disabled, default `0`). When `> 0`, starts with a small effective byte cap
+      (at least 64B or largest seed) and grows logarithmically as coverage plateaus.
     * `:worker_id` — optional worker identifier (used by `BeamFuzz.Pool` to prefix logs).
     * `:io` — print banner, status lines, and summary (default `true`).
 
@@ -140,6 +143,7 @@ defmodule BeamFuzz.Engine do
         Keyword.get(opts, :cmplog_colorize_steps, @default_cmplog_colorize_steps),
       adaptive_ops?: Keyword.get(opts, :adaptive_ops, false),
       adapt_every: Keyword.get(opts, :adapt_every, @default_adapt_every),
+      len_control: Keyword.get(opts, :len_control, 0),
       worker_id: Keyword.get(opts, :worker_id),
       io?: Keyword.get(opts, :io, true)
     }
@@ -255,6 +259,13 @@ defmodule BeamFuzz.Engine do
       op_weights_table: nil,
       last_adapt_exec: 0,
       max_input_bytes: Target.max_input_bytes(target),
+      effective_max_bytes:
+        initial_effective_max_bytes(
+          initial_inputs,
+          Target.max_input_bytes(target),
+          cfg.len_control
+        ),
+      last_len_growth_exec: 0,
       repair: Target.repair_fun(target),
       repair_rate: Target.repair_rate(target),
       custom_mutate: Target.custom_mutate_fun(target),
@@ -434,7 +445,13 @@ defmodule BeamFuzz.Engine do
             else: used_tokens
 
         {eval_cand, rng} =
-          Mutator.maybe_repair(cand, state.repair, state.repair_rate, state.max_input_bytes, rng)
+          Mutator.maybe_repair(
+            cand,
+            state.repair,
+            state.repair_rate,
+            state.effective_max_bytes,
+            rng
+          )
 
         {state, admitted?} = eval_input(state, eval_cand, false, parent_id, cfg)
         state = record_op_stat(state, op, admitted?)
@@ -473,7 +490,13 @@ defmodule BeamFuzz.Engine do
         {cand, op, _tok, rng} = apply_custom_mutation(base, state, rng)
 
         {cand, rng} =
-          Mutator.maybe_repair(cand, state.repair, state.repair_rate, state.max_input_bytes, rng)
+          Mutator.maybe_repair(
+            cand,
+            state.repair,
+            state.repair_rate,
+            state.effective_max_bytes,
+            rng
+          )
 
         {cand, op, rng}
       else
@@ -485,7 +508,7 @@ defmodule BeamFuzz.Engine do
             persistent_dictionary: state.persistent_dict_tuple,
             torc_dictionary: state.torc_dict_tuple,
             op_weights: state.op_weights_table,
-            max_bytes: state.max_input_bytes,
+            max_bytes: state.effective_max_bytes,
             repair: state.repair,
             repair_rate: state.repair_rate
           )
@@ -501,7 +524,7 @@ defmodule BeamFuzz.Engine do
           persistent_dictionary: state.persistent_dict_tuple,
           torc_dictionary: state.torc_dict_tuple,
           op_weights: state.op_weights_table,
-          max_bytes: state.max_input_bytes,
+          max_bytes: state.effective_max_bytes,
           repair: state.repair,
           repair_rate: state.repair_rate
         )
@@ -525,13 +548,16 @@ defmodule BeamFuzz.Engine do
       {idx, rng} = Mutator.rand_range(rng, 0, tuple_size(corpus) - 1)
       other = elem(corpus, idx)
       {seed, rng} = :rand.uniform_s(0xFFFFFFFF, rng)
-      cand = clamp_input(state.crossover.(cur, other, seed), state.max_input_bytes)
+      cand = clamp_input(state.crossover.(cur, other, seed), state.effective_max_bytes)
       {cand, :custom_crossover, nil, rng}
     else
       {seed, rng} = :rand.uniform_s(0xFFFFFFFF, rng)
 
       cand =
-        clamp_input(state.custom_mutate.(cur, seed, state.max_input_bytes), state.max_input_bytes)
+        clamp_input(
+          state.custom_mutate.(cur, seed, state.effective_max_bytes),
+          state.effective_max_bytes
+        )
 
       {cand, :custom_mutate, nil, rng}
     end
@@ -545,7 +571,7 @@ defmodule BeamFuzz.Engine do
       persistent_dictionary: state.persistent_dict_tuple,
       torc_dictionary: state.torc_dict_tuple,
       op_weights: state.op_weights_table,
-      max_bytes: state.max_input_bytes
+      max_bytes: state.effective_max_bytes
     )
   end
 
@@ -1166,8 +1192,44 @@ defmodule BeamFuzz.Engine do
     if rem(state.execs, 256) == 0 do
       now = System.monotonic_time(:millisecond)
       state = maybe_adapt_ops(state, cfg)
+      state = maybe_grow_len_control(state, cfg)
       state = maybe_sync_disk_corpus(state, now, cfg)
       maybe_print_status(state, now, cfg)
+    else
+      state
+    end
+  end
+
+  defp initial_effective_max_bytes(_initial_inputs, max_input_bytes, len_control)
+       when not is_integer(len_control) or len_control <= 0 do
+    max_input_bytes
+  end
+
+  defp initial_effective_max_bytes(initial_inputs, max_input_bytes, _len_control) do
+    max_seed = initial_inputs |> Enum.map(&byte_size/1) |> Enum.max(fn -> 0 end)
+    min(max(max_seed, 64), max_input_bytes)
+  end
+
+  defp maybe_grow_len_control(state, %{len_control: lc}) when not is_integer(lc) or lc <= 0 do
+    state
+  end
+
+  defp maybe_grow_len_control(state, %{len_control: lc}) do
+    if state.effective_max_bytes < state.max_input_bytes do
+      log_factor = max(floor(:math.log2(max(state.effective_max_bytes, 2))), 1)
+      threshold = lc * log_factor
+
+      if state.execs - state.last_len_growth_exec >= threshold do
+        grown =
+          min(
+            max(div(state.effective_max_bytes * 5, 4), state.effective_max_bytes + 8),
+            state.max_input_bytes
+          )
+
+        %{state | effective_max_bytes: grown, last_len_growth_exec: state.execs}
+      else
+        state
+      end
     else
       state
     end
@@ -1308,6 +1370,7 @@ defmodule BeamFuzz.Engine do
       cmplog_execs: state.cmplog_execs,
       cmplog_finds: state.cmplog_finds,
       vp_features: state.vp_features,
+      effective_max_bytes: state.effective_max_bytes,
       saved_count: state.saved_count,
       synced_count: state.synced_count,
       crashes: Enum.reverse(state.crashes)

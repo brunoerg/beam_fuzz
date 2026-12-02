@@ -184,6 +184,137 @@ defmodule BeamFuzz.Corpus do
     }
   end
 
+  @doc """
+  Merges one or more `source_dirs` into `dest_dir` for `target` (libFuzzer
+  `-merge=1` style).
+
+  Evaluates every unseen `.bin` candidate across `source_dirs`, automatically
+  skipping any crashing/invariant-failing input, and imports only the minimal
+  greedy set-cover of passing inputs that contribute new `{module, probe, bucket}`
+  coverage features beyond what `dest_dir` already covers.
+
+  Each entry in `source_dirs` may be either a corpus root containing
+  `<target_name>/*.bin` or a flat directory containing `*.bin` files directly.
+
+  ## Options
+
+    * `:dry_run` — compute merge results without writing files (default `false`).
+  """
+  @spec merge(module(), Path.t(), [Path.t()], keyword()) :: map()
+  def merge(target, dest_dir, source_dirs, opts \\ [])
+      when is_atom(target) and is_binary(dest_dir) and is_list(source_dirs) do
+    dry_run? = Keyword.get(opts, :dry_run, false)
+    mods = Target.modules(target)
+    Coverage.instrument!(mods)
+    Target.warmup(target)
+
+    total_lines = Coverage.total_lines(mods)
+    existing = load_with_paths(dest_dir, target)
+    existing_hashes = MapSet.new(existing, fn {_path, bin} -> :crypto.hash(:sha256, bin) end)
+
+    base_features =
+      Enum.reduce(existing, MapSet.new(), fn {_path, bin}, acc ->
+        Coverage.reset(mods)
+
+        case Oracle.check(target, bin, check_atoms: false) do
+          :ok -> MapSet.union(acc, MapSet.new(Coverage.hit_features(mods)))
+          {:fail, _} -> acc
+        end
+      end)
+
+    candidates = load_merge_candidates(source_dirs, target, existing_hashes)
+
+    {passing, skipped_crashes} =
+      Enum.reduce(candidates, {[], 0}, fn {path, bin, hash}, {pass_acc, crash_cnt} ->
+        Coverage.reset(mods)
+
+        case Oracle.check(target, bin, check_atoms: false) do
+          :ok ->
+            fts = MapSet.new(Coverage.hit_features(mods))
+            new_fts = MapSet.difference(fts, base_features)
+
+            if MapSet.size(new_fts) > 0 do
+              {[
+                 %{path: path, bin: bin, hash: hash, size: byte_size(bin), hits: new_fts}
+                 | pass_acc
+               ], crash_cnt}
+            else
+              {pass_acc, crash_cnt}
+            end
+
+          {:fail, _} ->
+            {pass_acc, crash_cnt + 1}
+        end
+      end)
+
+    new_universe =
+      Enum.reduce(passing, MapSet.new(), fn entry, acc ->
+        MapSet.union(acc, entry.hits)
+      end)
+
+    chosen = greedy_set_cover(Enum.reverse(passing), new_universe, [])
+
+    unless dry_run? do
+      Enum.each(chosen, fn entry ->
+        {:ok, _path} = save_one(dest_dir, target, entry.bin)
+      end)
+    end
+
+    %{
+      target: target,
+      target_name: Target.name(target),
+      dest_before_count: length(existing),
+      candidates_scanned: length(candidates),
+      skipped_crashes: skipped_crashes,
+      added_count: length(chosen),
+      added_bytes: Enum.sum(Enum.map(chosen, & &1.size)),
+      features_before: MapSet.size(base_features),
+      features_after: MapSet.size(MapSet.union(base_features, new_universe)),
+      total_lines: total_lines,
+      dry_run: dry_run?
+    }
+  end
+
+  defp load_merge_candidates(source_dirs, target, existing_hashes) do
+    {list_rev, _seen} =
+      Enum.reduce(source_dirs, {[], existing_hashes}, fn src_dir, acc ->
+        entries =
+          case load_with_paths(src_dir, target) do
+            [] -> load_flat_bins(src_dir)
+            found -> found
+          end
+
+        Enum.reduce(entries, acc, fn {path, bin}, {items, seen} ->
+          h = :crypto.hash(:sha256, bin)
+
+          if MapSet.member?(seen, h) do
+            {items, seen}
+          else
+            {[{path, bin, h} | items], MapSet.put(seen, h)}
+          end
+        end)
+      end)
+
+    list_rev
+    |> Enum.reverse()
+    |> Enum.sort_by(fn {path, bin, _h} -> {byte_size(bin), path} end)
+  end
+
+  defp load_flat_bins(dir) do
+    if File.dir?(dir) do
+      dir
+      |> File.ls!()
+      |> Enum.filter(&String.ends_with?(&1, ".bin"))
+      |> Enum.sort()
+      |> Enum.map(fn file ->
+        path = Path.join(dir, file)
+        {path, File.read!(path)}
+      end)
+    else
+      []
+    end
+  end
+
   defp greedy_set_cover([], _uncovered, acc), do: Enum.reverse(acc)
 
   defp greedy_set_cover(candidates, uncovered, acc) do

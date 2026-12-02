@@ -34,6 +34,7 @@ defmodule Mix.Tasks.Fuzz do
     * `--value-profile` — enable libFuzzer-style comparison-closeness coverage features
     * `--adaptive-ops` — enable MOpt-lite adaptive operator weight updates
     * `--no-heterogeneous` — disable AFL++-style heterogeneous multi-core worker roles
+    * `--len-control <n>` — libFuzzer-style incremental length ramping factor (`0` = disabled)
     * `--no-compile` — skip running `mix compile` before fuzzing
     * `--require <path>` — require extra target file(s) or directory (repeatable)
     * `--app-start` — start the OTP application before fuzzing (default: compile only)
@@ -64,6 +65,7 @@ defmodule Mix.Tasks.Fuzz do
     value_profile: :boolean,
     adaptive_ops: :boolean,
     heterogeneous: :boolean,
+    len_control: :integer,
     compile: :boolean,
     require: :keep,
     app_start: :boolean
@@ -125,6 +127,7 @@ defmodule Mix.Tasks.Fuzz do
         value_profile: Keyword.get(opts, :value_profile, false),
         adaptive_ops: Keyword.get(opts, :adaptive_ops, false),
         heterogeneous: Keyword.get(opts, :heterogeneous, true),
+        len_control: Keyword.get(opts, :len_control, 0),
         require: require_paths,
         app_start: Keyword.get(opts, :app_start, false)
       ]
@@ -168,7 +171,8 @@ defmodule Mix.Tasks.Fuzz do
         auto_dictionary: Keyword.get(opts, :auto_dict, true),
         cmplog: Keyword.get(opts, :cmplog, false),
         value_profile: Keyword.get(opts, :value_profile, false),
-        adaptive_ops: Keyword.get(opts, :adaptive_ops, false)
+        adaptive_ops: Keyword.get(opts, :adaptive_ops, false),
+        len_control: Keyword.get(opts, :len_control, 0)
       ]
       |> maybe_put(:seed, Keyword.get(opts, :seed))
       |> maybe_put(:corpus_dir, Keyword.get(opts, :corpus))
