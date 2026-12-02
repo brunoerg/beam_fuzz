@@ -45,6 +45,41 @@ defmodule Mix.Tasks.FuzzTasksTest do
     assert cov_out =~ "Coverage report for demo_clean"
     assert cov_out =~ "BeamFuzz.Test.DemoParser"
 
+    lcov_path = Path.join(tmp_dir, "lcov.info")
+    html_path = Path.join(tmp_dir, "cov.html")
+
+    lcov_msg =
+      capture_io(fn ->
+        Mix.Tasks.Fuzz.Cov.run([
+          "demo_clean",
+          "--corpus",
+          corpus_dir,
+          "--format",
+          "lcov",
+          "--output",
+          lcov_path
+        ])
+      end)
+
+    assert lcov_msg =~ "Wrote lcov coverage report"
+    assert File.read!(lcov_path) =~ "end_of_record"
+
+    html_msg =
+      capture_io(fn ->
+        Mix.Tasks.Fuzz.Cov.run([
+          "demo_clean",
+          "--corpus",
+          corpus_dir,
+          "--format",
+          "html",
+          "--output",
+          html_path
+        ])
+      end)
+
+    assert html_msg =~ "Wrote html coverage report"
+    assert File.read!(html_path) =~ "<!DOCTYPE html>"
+
     cmin_out =
       capture_io(fn ->
         Mix.Tasks.Fuzz.Cmin.run([

@@ -87,8 +87,10 @@ mix fuzz parser --jobs 4 --time 60 --save-corpus --corpus ../my-corpus
 mix fuzz.repro parser
 mix fuzz.repro parser tmp/fuzz_crashes/parser/crash-abc123.bin --minimize
 
-# Generate a per-module line coverage report (with exact uncovered source lines)
+# Generate a per-module line coverage report (text, LCOV, or HTML)
 mix fuzz.cov parser --corpus ../my-corpus --uncovered
+mix fuzz.cov parser --corpus ../my-corpus --format lcov --output lcov.info
+mix fuzz.cov parser --corpus ../my-corpus --format html --output tmp/coverage.html
 
 # Minimize an on-disk corpus via greedy set-cover
 mix fuzz.cmin parser --corpus ../my-corpus
