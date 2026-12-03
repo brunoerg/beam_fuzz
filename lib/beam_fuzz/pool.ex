@@ -124,6 +124,7 @@ defmodule BeamFuzz.Pool do
     value_profile? = Keyword.get(opts, :value_profile, false)
     adaptive_ops? = Keyword.get(opts, :adaptive_ops, false)
     heterogeneous? = Keyword.get(opts, :heterogeneous, true)
+    len_control = Keyword.get(opts, :len_control, 0)
     require_paths = Keyword.get(opts, :require, [])
     app_start? = Keyword.get(opts, :app_start, false)
     io? = Keyword.get(opts, :io, true)
@@ -203,6 +204,7 @@ defmodule BeamFuzz.Pool do
               cmplog: cmplog?,
               value_profile: value_profile?,
               adaptive_ops: adaptive_ops?,
+              len_control: len_control,
               io: true
             ]
             |> Keyword.merge(role_overrides)

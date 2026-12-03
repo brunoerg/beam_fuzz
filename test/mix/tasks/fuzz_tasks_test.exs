@@ -199,4 +199,20 @@ defmodule Mix.Tasks.FuzzTasksTest do
     assert out =~ "[demo_clean]"
     assert out =~ "0 failures"
   end
+
+  @tag :tmp_dir
+  test "mix fuzz.merge merges source corpora into destination corpus", %{tmp_dir: tmp_dir} do
+    dest = Path.join(tmp_dir, "dest")
+    src = Path.join(tmp_dir, "src")
+    BeamFuzz.Corpus.save_all(src, BeamFuzz.Test.CleanTarget, [<<4, 1>>, <<2, 0xAA, 0x55, 1>>])
+
+    out =
+      capture_io(fn ->
+        Mix.Tasks.Fuzz.Merge.run(["demo_clean", "--to", dest, "--from", src])
+      end)
+
+    assert out =~ "[demo_clean]"
+    assert out =~ "added="
+    assert BeamFuzz.Corpus.load(dest, BeamFuzz.Test.CleanTarget) != []
+  end
 end
