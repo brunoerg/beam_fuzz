@@ -31,6 +31,7 @@ defmodule Mix.Tasks.Fuzz do
     * `--cmplog` — enable comparison-feedback instrumentation (RedQueen-lite + TORC)
     * `--value-profile` — enable libFuzzer-style comparison-closeness coverage features
     * `--adaptive-ops` — enable MOpt-lite adaptive operator weight updates
+    * `--no-heterogeneous` — disable AFL++-style heterogeneous multi-core worker roles
     * `--no-compile` — skip running `mix compile` before fuzzing
     * `--require <path>` — require extra target file(s) or directory (repeatable)
     * `--app-start` — start the OTP application before fuzzing (default: compile only)
@@ -58,6 +59,7 @@ defmodule Mix.Tasks.Fuzz do
     cmplog: :boolean,
     value_profile: :boolean,
     adaptive_ops: :boolean,
+    heterogeneous: :boolean,
     compile: :boolean,
     require: :keep,
     app_start: :boolean
@@ -118,6 +120,7 @@ defmodule Mix.Tasks.Fuzz do
         cmplog: Keyword.get(opts, :cmplog, false),
         value_profile: Keyword.get(opts, :value_profile, false),
         adaptive_ops: Keyword.get(opts, :adaptive_ops, false),
+        heterogeneous: Keyword.get(opts, :heterogeneous, true),
         require: require_paths,
         app_start: Keyword.get(opts, :app_start, false)
       ]

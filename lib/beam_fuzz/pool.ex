@@ -90,6 +90,8 @@ defmodule BeamFuzz.Pool do
     * `:sync_interval_s` — cross-worker corpus sync interval in seconds (default `2`).
     * `:keep_going` — continue fuzzing after crashes (default `false`).
     * `:check_atoms` — enforce `:no_atom_leak` invariant (default `true`).
+    * `:heterogeneous` — assign AFL++-style diverse roles across workers when
+      `jobs >= 2` (`:main`, `:cmplog`, `:mopt`, `:deep_havoc`, `:havoc`; default `true`).
     * `:require` — extra target file paths passed through to workers (default `[]`).
     * `:app_start` — start the current Mix project OTP application inside each worker (default `false`).
     * `:io` — print coordinator banner, worker logs, and aggregate summary (default `true`).
@@ -119,6 +121,7 @@ defmodule BeamFuzz.Pool do
     cmplog? = Keyword.get(opts, :cmplog, false)
     value_profile? = Keyword.get(opts, :value_profile, false)
     adaptive_ops? = Keyword.get(opts, :adaptive_ops, false)
+    heterogeneous? = Keyword.get(opts, :heterogeneous, true)
     require_paths = Keyword.get(opts, :require, [])
     app_start? = Keyword.get(opts, :app_start, false)
     io? = Keyword.get(opts, :io, true)
@@ -134,6 +137,18 @@ defmodule BeamFuzz.Pool do
     pa_args = worker_code_path_args()
     app = current_mix_app()
 
+    base_role_opts = [
+      cmplog: cmplog?,
+      adaptive_ops: adaptive_ops?,
+      heterogeneous: heterogeneous?
+    ]
+
+    role_map =
+      for worker_id <- 1..jobs, into: %{} do
+        {role, _overrides} = worker_profile(worker_id, jobs, base_role_opts)
+        {worker_id, role}
+      end
+
     if io? do
       mode_str =
         cond do
@@ -143,9 +158,17 @@ defmodule BeamFuzz.Pool do
           true -> "time=#{time_s}s/target"
         end
 
+      roles_str =
+        if heterogeneous? and jobs >= 2 do
+          roles_list = Enum.map_join(1..jobs, ",", &Map.fetch!(role_map, &1))
+          ", roles=#{roles_list}"
+        else
+          ""
+        end
+
       IO.puts(
         "BeamFuzz Pool (OTP #{System.otp_release()} :line_counters, " <>
-          "jobs=#{jobs}, seed=#{base_seed}, #{mode_str}, targets=#{Enum.join(target_names, ",")})"
+          "jobs=#{jobs}#{roles_str}, seed=#{base_seed}, #{mode_str}, targets=#{Enum.join(target_names, ",")})"
       )
     end
 
@@ -155,13 +178,10 @@ defmodule BeamFuzz.Pool do
       workers =
         for worker_id <- 1..jobs, into: %{} do
           worker_seed = base_seed + (worker_id - 1) * 1_000_003
+          {role, role_overrides} = worker_profile(worker_id, jobs, base_role_opts)
 
-          worker_cfg = %{
-            app: app,
-            app_start?: app_start?,
-            targets: targets,
-            require_paths: require_paths,
-            engine_opts: [
+          engine_opts =
+            [
               worker_id: worker_id,
               seed: worker_seed,
               time_ms: max(time_s, 0) * 1_000,
@@ -181,6 +201,14 @@ defmodule BeamFuzz.Pool do
               adaptive_ops: adaptive_ops?,
               io: true
             ]
+            |> Keyword.merge(role_overrides)
+
+          worker_cfg = %{
+            app: app,
+            app_start?: app_start?,
+            targets: targets,
+            require_paths: require_paths,
+            engine_opts: engine_opts
           }
 
           cfg_b64 = worker_cfg |> :erlang.term_to_binary() |> Base.encode64()
@@ -212,6 +240,7 @@ defmodule BeamFuzz.Pool do
           {port,
            %{
              worker_id: worker_id,
+             role: role,
              os_pid: os_pid,
              summaries: [],
              exit_status: nil,
@@ -221,7 +250,7 @@ defmodule BeamFuzz.Pool do
 
       finished = collect_loop(workers, %{}, keep_going?, io?)
       wall_ms = max(System.monotonic_time(:millisecond) - started_ms, 1)
-      aggregate = aggregate_results(targets, finished, jobs, wall_ms)
+      aggregate = aggregate_results(targets, finished, jobs, wall_ms, role_map)
 
       if io? do
         if aggregate.crashes == [] and aggregate.worker_errors == [] do
@@ -247,6 +276,49 @@ defmodule BeamFuzz.Pool do
       if cleanup_sync_dir? do
         File.rm_rf(sync_dir)
       end
+    end
+  end
+
+  @doc """
+  Returns `{role, engine_opt_overrides}` for `worker_id` in a `jobs`-worker pool.
+
+  When `heterogeneous: true` (default) and `jobs >= 2`, assigns AFL++-style
+  complementary roles so one core runs CmpLog, one runs MOpt-lite adaptive
+  operator weights, one runs deeper havoc, and remaining cores run full-speed
+  havoc:
+
+    * worker 1 — `:main` (fast default havoc)
+    * worker 2 — `:cmplog` (`cmplog: true`)
+    * worker 3 — `:mopt` (`adaptive_ops: true, adapt_every: 25_000`)
+    * worker 4 — `:deep_havoc` (`mutate_depth: 8, trim_corpus: false`)
+    * workers 5+ — `:havoc` (fast havoc with alternating `mutate_depth`)
+  """
+  @spec worker_profile(pos_integer(), pos_integer(), keyword()) :: {atom(), keyword()}
+  def worker_profile(worker_id, jobs, opts \\ [])
+      when is_integer(worker_id) and worker_id >= 1 and is_integer(jobs) and jobs >= 1 do
+    heterogeneous? = Keyword.get(opts, :heterogeneous, true)
+
+    cond do
+      not heterogeneous? or jobs < 2 ->
+        {:uniform, []}
+
+      worker_id == 1 ->
+        {:main, []}
+
+      worker_id == 2 ->
+        {:cmplog, [cmplog: true]}
+
+      worker_id == 3 ->
+        {:mopt, [adaptive_ops: true, adapt_every: 25_000]}
+
+      worker_id == 4 ->
+        {:deep_havoc, [mutate_depth: 8, trim_corpus: false]}
+
+      rem(worker_id, 2) == 1 ->
+        {:havoc, [mutate_depth: 5]}
+
+      true ->
+        {:havoc, [mutate_depth: 3]}
     end
   end
 
@@ -370,7 +442,7 @@ defmodule BeamFuzz.Pool do
     {tmp, true}
   end
 
-  defp aggregate_results(targets, finished_map, jobs, wall_ms) do
+  defp aggregate_results(targets, finished_map, jobs, wall_ms, role_map) do
     workers = Map.values(finished_map)
     all_summaries = Enum.flat_map(workers, & &1.summaries)
 
@@ -423,6 +495,7 @@ defmodule BeamFuzz.Pool do
 
     %{
       jobs: jobs,
+      worker_roles: role_map,
       wall_ms: wall_ms,
       total_execs: total_execs,
       combined_execs_per_sec: round(total_execs * 1_000 / wall_ms),
