@@ -197,7 +197,7 @@ defmodule BeamFuzz.Target do
   @doc "Returns the normalized string name of `target`."
   @spec name(module()) :: String.t()
   def name(target) when is_atom(target) do
-    if function_exported?(target, :name, 0) do
+    if exported?(target, :name, 0) do
       case target.name() do
         atom when is_atom(atom) -> Atom.to_string(atom)
         str when is_binary(str) -> str
@@ -218,7 +218,7 @@ defmodule BeamFuzz.Target do
   @doc "Returns the configured invariants for `target`."
   @spec invariants(module()) :: [Oracle.invariant()]
   def invariants(target) when is_atom(target) do
-    if function_exported?(target, :invariants, 0),
+    if exported?(target, :invariants, 0),
       do: target.invariants(),
       else: @default_invariants
   end
@@ -226,13 +226,13 @@ defmodule BeamFuzz.Target do
   @doc "Returns the dictionary tokens for `target`."
   @spec dictionary(module()) :: [binary()]
   def dictionary(target) when is_atom(target) do
-    if function_exported?(target, :dictionary, 0), do: target.dictionary(), else: []
+    if exported?(target, :dictionary, 0), do: target.dictionary(), else: []
   end
 
   @doc "Returns `true` if automatic BEAM bytecode dictionary extraction is enabled for `target`."
   @spec auto_dictionary?(module()) :: boolean()
   def auto_dictionary?(target) when is_atom(target) do
-    if function_exported?(target, :auto_dictionary?, 0),
+    if exported?(target, :auto_dictionary?, 0),
       do: target.auto_dictionary?(),
       else: true
   end
@@ -240,7 +240,7 @@ defmodule BeamFuzz.Target do
   @doc "Returns the maximum mutated input size in bytes for `target`."
   @spec max_input_bytes(module()) :: pos_integer()
   def max_input_bytes(target) when is_atom(target) do
-    if function_exported?(target, :max_input_bytes, 0),
+    if exported?(target, :max_input_bytes, 0),
       do: target.max_input_bytes(),
       else: @default_max_input_bytes
   end
@@ -248,13 +248,13 @@ defmodule BeamFuzz.Target do
   @doc "Returns `&target.repair/1` if implemented, or `nil`."
   @spec repair_fun(module()) :: (binary() -> binary()) | nil
   def repair_fun(target) when is_atom(target) do
-    if function_exported?(target, :repair, 1), do: &target.repair/1, else: nil
+    if exported?(target, :repair, 1), do: &target.repair/1, else: nil
   end
 
   @doc "Returns the repair application rate for `target`."
   @spec repair_rate(module()) :: float()
   def repair_rate(target) when is_atom(target) do
-    if function_exported?(target, :repair_rate, 0),
+    if exported?(target, :repair_rate, 0),
       do: target.repair_rate(),
       else: @default_repair_rate
   end
@@ -262,7 +262,7 @@ defmodule BeamFuzz.Target do
   @doc "Returns the declared input format (`:binary` or `:etf`) for `target`."
   @spec input_format(module()) :: :binary | :etf
   def input_format(target) when is_atom(target) do
-    if function_exported?(target, :input_format, 0),
+    if exported?(target, :input_format, 0),
       do: target.input_format(),
       else: :binary
   end
@@ -276,7 +276,7 @@ defmodule BeamFuzz.Target do
           (binary(), non_neg_integer(), pos_integer() -> binary()) | nil
   def custom_mutate_fun(target) when is_atom(target) do
     cond do
-      function_exported?(target, :mutate, 3) -> &target.mutate/3
+      exported?(target, :mutate, 3) -> &target.mutate/3
       input_format(target) == :etf -> &TermMutator.mutate/3
       true -> nil
     end
@@ -289,7 +289,7 @@ defmodule BeamFuzz.Target do
   @spec custom_mutate_rate(module()) :: float()
   def custom_mutate_rate(target) when is_atom(target) do
     cond do
-      function_exported?(target, :custom_mutate_rate, 0) -> target.custom_mutate_rate()
+      exported?(target, :custom_mutate_rate, 0) -> target.custom_mutate_rate()
       custom_mutate_fun(target) != nil -> @default_custom_mutate_rate
       true -> 0.0
     end
@@ -302,7 +302,7 @@ defmodule BeamFuzz.Target do
   @spec crossover_fun(module()) :: (binary(), binary(), non_neg_integer() -> binary()) | nil
   def crossover_fun(target) when is_atom(target) do
     cond do
-      function_exported?(target, :crossover, 3) -> &target.crossover/3
+      exported?(target, :crossover, 3) -> &target.crossover/3
       input_format(target) == :etf -> &TermMutator.crossover/3
       true -> nil
     end
@@ -311,9 +311,14 @@ defmodule BeamFuzz.Target do
   @doc "Runs `target.warmup/0` and ensures all target modules are loaded."
   @spec warmup(module()) :: :ok
   def warmup(target) when is_atom(target) do
+    Code.ensure_loaded!(target)
     Enum.each(modules(target), &Code.ensure_loaded!/1)
-    if function_exported?(target, :warmup, 0), do: target.warmup()
+    if exported?(target, :warmup, 0), do: target.warmup()
     :ok
+  end
+
+  defp exported?(mod, fun, arity) do
+    Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity)
   end
 
   @doc "Returns `true` if `mod` implements the `BeamFuzz.Target` behaviour."
