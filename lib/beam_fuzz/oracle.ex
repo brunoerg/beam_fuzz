@@ -9,6 +9,12 @@ defmodule BeamFuzz.Oracle do
       across execution (prevents untrusted-input atom-table exhaustion). Can be
       toggled off per call with `check_atoms: false` (e.g. inside `async: true`
       ExUnit tests where concurrent tests may lazily load modules).
+    * `:no_process_leak` — `:erlang.system_info(:process_count)` must not grow
+      across execution (catches orphaned spawned processes).
+    * `:no_ets_leak` — `length(:ets.all())` must not grow across execution
+      (catches leaked ETS tables).
+    * `:no_port_leak` — `:erlang.system_info(:port_count)` must not grow across
+      execution (catches unclosed ports/sockets).
     * `{:reductions, opts}` — enforces a linear reduction budget
       `floor + byte_size(input) * per_byte` to catch algorithmic complexity / CPU
       amplification DoS bugs. Defaults: `floor: 50_000, per_byte: 500`.
@@ -31,6 +37,9 @@ defmodule BeamFuzz.Oracle do
   @type invariant ::
           :no_crash
           | :no_atom_leak
+          | :no_process_leak
+          | :no_ets_leak
+          | :no_port_leak
           | {:reductions, keyword()}
           | {:memory, keyword()}
           | {:timeout, pos_integer()}
@@ -51,6 +60,8 @@ defmodule BeamFuzz.Oracle do
 
     * `:invariants` — overrides target invariants (required/defaulted when passing a function).
     * `:check_atoms` — boolean (default `true`). Set `false` inside `async: true` tests.
+    * `:check_resources` — boolean (default `true`). Set `false` to skip VM-global
+      `:no_process_leak` / `:no_ets_leak` / `:no_port_leak` checks in concurrent tests.
     * `:timeout_ms` — optional hard execution timeout in milliseconds (overrides `{:timeout, ms}` invariant when set).
   """
   @spec check(module() | (binary() -> any()), binary(), keyword()) :: :ok | {:fail, term()}
@@ -66,6 +77,10 @@ defmodule BeamFuzz.Oracle do
       end
 
     check_atoms? = Keyword.get(opts, :check_atoms, true) and :no_atom_leak in invariants
+    check_res? = Keyword.get(opts, :check_resources, true)
+    check_procs? = check_res? and :no_process_leak in invariants
+    check_ets? = check_res? and :no_ets_leak in invariants
+    check_ports? = check_res? and :no_port_leak in invariants
     no_crash? = :no_crash in invariants
     red_opts = find_tuple_opt(invariants, :reductions)
     mem_opts = find_tuple_opt(invariants, :memory)
@@ -75,9 +90,28 @@ defmodule BeamFuzz.Oracle do
 
     exec_result =
       if is_integer(timeout_ms) and timeout_ms > 0 do
-        run_with_timeout(fun, input, no_crash?, red_opts, mem_opts, timeout_ms)
+        run_with_timeout(
+          fun,
+          input,
+          no_crash?,
+          check_procs?,
+          check_ets?,
+          check_ports?,
+          red_opts,
+          mem_opts,
+          timeout_ms
+        )
       else
-        run_in_process(fun, input, no_crash?, red_opts, mem_opts)
+        run_in_process(
+          fun,
+          input,
+          no_crash?,
+          check_procs?,
+          check_ets?,
+          check_ports?,
+          red_opts,
+          mem_opts
+        )
       end
 
     case exec_result do
@@ -89,7 +123,19 @@ defmodule BeamFuzz.Oracle do
     end
   end
 
-  defp run_in_process(fun, input, no_crash?, red_opts, mem_opts) do
+  defp run_in_process(
+         fun,
+         input,
+         no_crash?,
+         check_procs?,
+         check_ets?,
+         check_ports?,
+         red_opts,
+         mem_opts
+       ) do
+    procs_before = if check_procs?, do: :erlang.system_info(:process_count), else: 0
+    ets_before = if check_ets?, do: length(:ets.all()), else: 0
+    ports_before = if check_ports?, do: :erlang.system_info(:port_count), else: 0
     reds_before = if red_opts != nil, do: elem(Process.info(self(), :reductions), 1), else: 0
     mem_before = if mem_opts != nil, do: elem(Process.info(self(), :memory), 1), else: 0
 
@@ -110,20 +156,44 @@ defmodule BeamFuzz.Oracle do
         fail
 
       :ok ->
-        with :ok <- check_reductions(red_opts, reds_before, byte_size(input)),
+        with :ok <- check_processes(check_procs?, procs_before),
+             :ok <- check_ets(check_ets?, ets_before),
+             :ok <- check_ports(check_ports?, ports_before),
+             :ok <- check_reductions(red_opts, reds_before, byte_size(input)),
              :ok <- check_memory(mem_opts, mem_before, byte_size(input)) do
           :ok
         end
     end
   end
 
-  defp run_with_timeout(fun, input, no_crash?, red_opts, mem_opts, timeout_ms) do
+  defp run_with_timeout(
+         fun,
+         input,
+         no_crash?,
+         check_procs?,
+         check_ets?,
+         check_ports?,
+         red_opts,
+         mem_opts,
+         timeout_ms
+       ) do
     parent = self()
     ref = make_ref()
 
     {pid, mref} =
       spawn_monitor(fn ->
-        res = run_in_process(fun, input, no_crash?, red_opts, mem_opts)
+        res =
+          run_in_process(
+            fun,
+            input,
+            no_crash?,
+            check_procs?,
+            check_ets?,
+            check_ports?,
+            red_opts,
+            mem_opts
+          )
+
         send(parent, {ref, res})
       end)
 
@@ -276,6 +346,42 @@ defmodule BeamFuzz.Oracle do
 
     if atoms_after > atoms_before do
       {:fail, {:atom_leak, atoms_after - atoms_before}}
+    else
+      :ok
+    end
+  end
+
+  defp check_processes(false, _before), do: :ok
+
+  defp check_processes(true, procs_before) do
+    procs_after = :erlang.system_info(:process_count)
+
+    if procs_after > procs_before do
+      {:fail, {:process_leak, procs_after - procs_before}}
+    else
+      :ok
+    end
+  end
+
+  defp check_ets(false, _before), do: :ok
+
+  defp check_ets(true, ets_before) do
+    ets_after = length(:ets.all())
+
+    if ets_after > ets_before do
+      {:fail, {:ets_leak, ets_after - ets_before}}
+    else
+      :ok
+    end
+  end
+
+  defp check_ports(false, _before), do: :ok
+
+  defp check_ports(true, ports_before) do
+    ports_after = :erlang.system_info(:port_count)
+
+    if ports_after > ports_before do
+      {:fail, {:port_leak, ports_after - ports_before}}
     else
       :ok
     end
