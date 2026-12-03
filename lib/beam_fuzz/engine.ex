@@ -19,6 +19,7 @@ defmodule BeamFuzz.Engine do
     Corpus,
     Coverage,
     Dictionary,
+    EdgeCoverage,
     Minimizer,
     Mutator,
     Oracle,
@@ -78,6 +79,8 @@ defmodule BeamFuzz.Engine do
     * `:value_profile` — record comparison closeness (matching bits / common
       prefix length) as synthetic coverage features (libFuzzer
       `-use_value_profile`; default `false`).
+    * `:edge_coverage` — enable AFL++-style `prev XOR cur` branch-transition
+      edge coverage alongside OTP `:line_counters` (default `false`).
     * `:cmplog_every` — run the CmpLog stage on an entry's first pick and every
       `N`th pick thereafter (default `64`).
     * `:cmplog_max_entries` — max comparison pairs logged per stage execution
@@ -133,6 +136,7 @@ defmodule BeamFuzz.Engine do
       reduce_inputs?: Keyword.get(opts, :reduce_inputs, true),
       cmplog?: Keyword.get(opts, :cmplog, false),
       value_profile?: Keyword.get(opts, :value_profile, false),
+      edge_coverage?: Keyword.get(opts, :edge_coverage, false),
       cmplog_every: Keyword.get(opts, :cmplog_every, @default_cmplog_every),
       cmplog_max_entries: Keyword.get(opts, :cmplog_max_entries, @default_cmplog_max_entries),
       cmplog_max_candidates:
@@ -150,7 +154,14 @@ defmodule BeamFuzz.Engine do
 
     all_mods = targets |> Enum.flat_map(&Target.modules/1) |> Enum.uniq()
     if cfg.cmplog? or cfg.value_profile?, do: CmpLog.ensure_started()
-    Coverage.instrument!(all_mods, cmplog: cfg.cmplog?, value_profile: cfg.value_profile?)
+    if cfg.edge_coverage?, do: EdgeCoverage.ensure_started()
+
+    Coverage.instrument!(all_mods,
+      cmplog: cfg.cmplog?,
+      value_profile: cfg.value_profile?,
+      edge_coverage: cfg.edge_coverage?
+    )
+
     Enum.each(targets, &Target.warmup/1)
 
     continuous? = cfg.time_ms == 0 and cfg.max_runs == 0
@@ -184,6 +195,7 @@ defmodule BeamFuzz.Engine do
     states = Enum.map(targets, &init_target_state(&1, cfg))
 
     if cfg.value_profile?, do: CmpLog.enable_value_profile()
+    if cfg.edge_coverage?, do: EdgeCoverage.enable()
 
     {final_states, _rng} =
       try do
@@ -196,6 +208,7 @@ defmodule BeamFuzz.Engine do
         end
       after
         if cfg.value_profile?, do: CmpLog.disable_value_profile()
+        if cfg.edge_coverage?, do: EdgeCoverage.disable()
       end
 
     summaries = Enum.map(final_states, &summarize/1)
@@ -275,6 +288,8 @@ defmodule BeamFuzz.Engine do
       synced_files: synced_files,
       lines_hit: MapSet.new(),
       cov_buckets: %{},
+      edge_buckets: %{},
+      edge_features: 0,
       features: 0,
       total_lines: total_lines,
       execs: 0,
@@ -582,6 +597,7 @@ defmodule BeamFuzz.Engine do
   defp eval_input(state, input, seed?, parent_id, cfg) do
     Coverage.reset(state.mods)
     if cfg.value_profile?, do: CmpLog.reset_value_profile()
+    if cfg.edge_coverage?, do: EdgeCoverage.reset()
     reds_before = elem(Process.info(self(), :reductions), 1)
 
     oracle_result =
@@ -621,9 +637,18 @@ defmodule BeamFuzz.Engine do
             {false, state.vp_state, 0, []}
           end
 
-        features = features + vp_added
+        {new_edge?, new_edge_ft?, edge_buckets, edge_added, edge_hits} =
+          if cfg.edge_coverage? do
+            EdgeCoverage.drain(state.edge_buckets)
+          else
+            {false, false, state.edge_buckets, 0, []}
+          end
+
+        features = features + vp_added + edge_added
         vp_features = state.vp_features + vp_added
-        new_ft? = new_ft? or new_vp?
+        edge_features = state.edge_features + edge_added
+        new_line? = new_line? or new_edge?
+        new_ft? = new_ft? or new_vp? or new_edge_ft?
 
         if new_line? or new_ft? or seed? do
           reds_used = reduction_cost_bucket(max(reds_after - reds_before, 1))
@@ -638,13 +663,15 @@ defmodule BeamFuzz.Engine do
             | execs: state.execs + 1,
               lines_hit: lines_hit,
               cov_buckets: cov_buckets,
+              edge_buckets: edge_buckets,
+              edge_features: edge_features,
               features: features,
               vp_state: vp_state,
               vp_features: vp_features,
               scheduler: scheduler
           }
 
-          hit_features = Coverage.hit_features(state.mods) ++ vp_hits
+          hit_features = Coverage.hit_features(state.mods) ++ vp_hits ++ edge_hits
 
           state =
             add_to_corpus(
@@ -949,6 +976,7 @@ defmodule BeamFuzz.Engine do
         else
           Coverage.reset(st.mods)
           if cfg.value_profile?, do: CmpLog.reset_value_profile()
+          if cfg.edge_coverage?, do: EdgeCoverage.reset()
 
           case Oracle.check(st.target, cand,
                  check_atoms: cfg.check_atoms?,
@@ -971,6 +999,14 @@ defmodule BeamFuzz.Engine do
                   []
                 end
 
+              edge_hits =
+                if cfg.edge_coverage? do
+                  {_, _, _, _, hits} = EdgeCoverage.drain(%{})
+                  hits
+                else
+                  []
+                end
+
               st = %{
                 st
                 | execs: st.execs + 1,
@@ -979,7 +1015,7 @@ defmodule BeamFuzz.Engine do
                   features: features
               }
 
-              cand_fts = Coverage.hit_features(st.mods) ++ vp_hits
+              cand_fts = Coverage.hit_features(st.mods) ++ vp_hits ++ edge_hits
 
               if MapSet.subset?(required_set, MapSet.new(cand_fts)) do
                 {true, {st, cand_fts, feat_hash}}
@@ -1359,6 +1395,8 @@ defmodule BeamFuzz.Engine do
       execs_per_sec: round(state.execs * 1_000 / ms),
       lines_hit: hit,
       total_lines: state.total_lines,
+      edges_hit: map_size(state.edge_buckets),
+      edge_features: state.edge_features,
       features: state.features,
       coverage_pct:
         if(state.total_lines > 0, do: Float.round(hit * 100.0 / state.total_lines, 1), else: 0.0),

@@ -130,6 +130,29 @@ defmodule BeamFuzz.Test.BenchParser do
   end
 
   def decode_hang(_), do: :ok
+
+  # Order-sensitive transition parser: `step(1)` followed by `step(2)` hits the
+  # exact same lines as `step(2)` followed by `step(1)`, but distinct `prev XOR cur` edges.
+  def decode_order_sensitive(<<a::8, b::8, c::8, _rest::binary>>) do
+    s1 = order_step(a, 0)
+    s2 = order_step(b, s1)
+    s3 = order_step(c, s2)
+
+    if s3 == :boom do
+      raise "order sensitive edge crash"
+    else
+      {:ok, s3}
+    end
+  end
+
+  def decode_order_sensitive(_), do: {:error, :short}
+
+  defp order_step(1, _state), do: :a
+  defp order_step(2, :a), do: :ab
+  defp order_step(2, _state), do: :b
+  defp order_step(3, :ab), do: :boom
+  defp order_step(3, _state), do: :c
+  defp order_step(_, state), do: state
 end
 
 defmodule BeamFuzz.Test.LengthConstCrashTarget do
