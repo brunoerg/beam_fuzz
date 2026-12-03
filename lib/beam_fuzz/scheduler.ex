@@ -33,6 +33,7 @@ defmodule BeamFuzz.Scheduler do
           bin: binary(),
           hash: binary(),
           size: non_neg_integer(),
+          reductions: pos_integer(),
           features: [feature_key()],
           feature_hash: non_neg_integer() | nil,
           new_cov?: boolean(),
@@ -171,6 +172,7 @@ defmodule BeamFuzz.Scheduler do
       {:duplicate, sched}
     else
       exec = Keyword.get(opts, :exec, sched.current_exec)
+      reductions = max(Keyword.get(opts, :reductions, 1), 1)
       feature_hash = Keyword.get(opts, :feature_hash)
       trimmed? = Keyword.get(opts, :trimmed?, not new_cov?)
       current_exec = max(sched.current_exec, exec)
@@ -182,6 +184,7 @@ defmodule BeamFuzz.Scheduler do
         bin: bin,
         hash: h,
         size: byte_size(bin),
+        reductions: reductions,
         features: features,
         feature_hash: feature_hash,
         new_cov?: new_cov?,
@@ -319,15 +322,17 @@ defmodule BeamFuzz.Scheduler do
 
   @doc """
   Computes an integer energy weight (`1..64`) for an entry given feature
-  frequencies, current execution count, and whether the entry is favored.
+  frequencies, current execution count, favored status, and optional corpus
+  average BEAM reductions (penalizing slow entries deterministically).
   """
   @spec entry_weight(
           entry(),
           %{optional(feature_key()) => pos_integer()},
           non_neg_integer(),
-          boolean()
+          boolean(),
+          pos_integer() | nil
         ) :: pos_integer()
-  def entry_weight(entry, feature_freq, current_exec, favored? \\ true) do
+  def entry_weight(entry, feature_freq, current_exec, favored? \\ true, avg_reductions \\ nil) do
     min_freq = min_feature_freq(entry.features, feature_freq)
 
     base = 4
@@ -360,8 +365,22 @@ defmodule BeamFuzz.Scheduler do
     yield = min(entry.finds, 4) * 2
     decay = 1 + floor(:math.log2(1 + entry.picks / 256))
     raw = div(base + rarity + size_bonus + recency + yield, decay)
+    raw = apply_reduction_speed_factor(raw, Map.get(entry, :reductions, 1), avg_reductions)
     weight = if favored?, do: raw, else: max(div(raw, 4), 1)
     min(max(weight, 1), 64)
+  end
+
+  defp apply_reduction_speed_factor(raw, _reds, nil), do: raw
+  defp apply_reduction_speed_factor(raw, _reds, avg) when avg <= 0, do: raw
+
+  defp apply_reduction_speed_factor(raw, reds, avg) do
+    cond do
+      reds > avg * 10 -> max(div(raw, 8), 1)
+      reds > avg * 5 -> max(div(raw, 4), 1)
+      reds > avg * 2 -> max(div(raw, 2), 1)
+      reds * 2 <= avg -> div(raw * 5, 4)
+      true -> raw
+    end
   end
 
   @doc "Returns `true` if entry `id` has not yet been trimmed and is eligible for trimming."
@@ -489,12 +508,14 @@ defmodule BeamFuzz.Scheduler do
               end
 
             new_feat_hash = Keyword.get(opts, :feature_hash, entry.feature_hash)
+            new_reds = max(Keyword.get(opts, :reductions, Map.get(entry, :reductions, 1)), 1)
 
             entry2 = %{
               entry
               | bin: new_bin,
                 hash: new_hash,
                 size: new_size,
+                reductions: new_reds,
                 features: new_features,
                 feature_hash: new_feat_hash,
                 trimmed?: trimmed?
@@ -529,6 +550,7 @@ defmodule BeamFuzz.Scheduler do
 
     favored_ids = compute_favored_ids(ordered)
     feature_hash_index = compute_feature_hash_index(ordered)
+    avg_reductions = compute_avg_reductions(ordered)
 
     {updated_entries, bins_rev, ids_rev, slots_rev, _idx} =
       Enum.reduce(ordered, {entries, [], [], [], 0}, fn entry, {emap, bins, ids, slots, idx} ->
@@ -539,7 +561,7 @@ defmodule BeamFuzz.Scheduler do
         entry2 = %{entry | favored?: fav?, picks: p, finds: f}
         emap = Map.put(emap, entry.id, entry2)
 
-        w = entry_weight(entry2, feature_freq, sched.current_exec, fav?)
+        w = entry_weight(entry2, feature_freq, sched.current_exec, fav?, avg_reductions)
         slots = prepend_repeated(idx, w, slots)
         {emap, [entry2.bin | bins], [entry2.id | ids], slots, idx + 1}
       end)
@@ -568,7 +590,9 @@ defmodule BeamFuzz.Scheduler do
 
   defp compute_best_by_feature(ordered_entries) do
     Enum.reduce(ordered_entries, %{}, fn entry, acc ->
-      key = {entry.size, entry.id}
+      reds = Map.get(entry, :reductions, 1)
+      # Rank by size * reductions (AFL++ len * exec_us), ties to size then lowest id.
+      key = {max(entry.size, 1) * reds, entry.size, entry.id}
 
       Enum.reduce(entry.features, acc, fn ft, m ->
         case Map.fetch(m, ft) do
@@ -577,6 +601,17 @@ defmodule BeamFuzz.Scheduler do
         end
       end)
     end)
+  end
+
+  defp compute_avg_reductions([]), do: nil
+
+  defp compute_avg_reductions(ordered_entries) do
+    {sum, cnt} =
+      Enum.reduce(ordered_entries, {0, 0}, fn e, {s, c} ->
+        {s + Map.get(e, :reductions, 1), c + 1}
+      end)
+
+    max(div(sum, max(cnt, 1)), 1)
   end
 
   # Maps feature_hash => {largest_replaceable_id, size} among fuzz-discovered entries.
