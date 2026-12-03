@@ -56,11 +56,13 @@ defmodule BeamFuzz.Coverage do
     * `:force` — re-instrument even if already instrumented (default `false`).
     * `:cmplog` — also apply `BeamFuzz.CmpLog.Transform` for comparison feedback
       (default `false`).
+    * `:value_profile` — enable `BeamFuzz.CmpLog.Transform` for value-profile
+      comparison progress features (default `false`).
   """
   @spec instrument([module()], keyword()) :: :ok | {:error, term()}
   def instrument(modules, opts \\ []) when is_list(modules) do
     force? = Keyword.get(opts, :force, false)
-    cmplog? = Keyword.get(opts, :cmplog, false)
+    cmplog? = Keyword.get(opts, :cmplog, false) or Keyword.get(opts, :value_profile, false)
 
     if supported?() do
       _ = :code.set_coverage_mode(:line_counters)

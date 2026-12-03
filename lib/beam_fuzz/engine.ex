@@ -73,6 +73,9 @@ defmodule BeamFuzz.Engine do
       strictly smaller input hits the exact same feature set (default `true`).
     * `:cmplog` — enable comparison-feedback instrumentation (RedQueen-lite +
       TORC pool; default `false`).
+    * `:value_profile` — record comparison closeness (matching bits / common
+      prefix length) as synthetic coverage features (libFuzzer
+      `-use_value_profile`; default `false`).
     * `:cmplog_every` — run the CmpLog stage on an entry's first pick and every
       `N`th pick thereafter (default `64`).
     * `:cmplog_max_entries` — max comparison pairs logged per stage execution
@@ -122,6 +125,7 @@ defmodule BeamFuzz.Engine do
       trim_max_steps: Keyword.get(opts, :trim_max_steps, @default_trim_max_steps),
       reduce_inputs?: Keyword.get(opts, :reduce_inputs, true),
       cmplog?: Keyword.get(opts, :cmplog, false),
+      value_profile?: Keyword.get(opts, :value_profile, false),
       cmplog_every: Keyword.get(opts, :cmplog_every, @default_cmplog_every),
       cmplog_max_entries: Keyword.get(opts, :cmplog_max_entries, @default_cmplog_max_entries),
       cmplog_max_candidates:
@@ -137,8 +141,8 @@ defmodule BeamFuzz.Engine do
     }
 
     all_mods = targets |> Enum.flat_map(&Target.modules/1) |> Enum.uniq()
-    if cfg.cmplog?, do: CmpLog.ensure_started()
-    Coverage.instrument!(all_mods, cmplog: cfg.cmplog?)
+    if cfg.cmplog? or cfg.value_profile?, do: CmpLog.ensure_started()
+    Coverage.instrument!(all_mods, cmplog: cfg.cmplog?, value_profile: cfg.value_profile?)
     Enum.each(targets, &Target.warmup/1)
 
     continuous? = cfg.time_ms == 0 and cfg.max_runs == 0
@@ -171,13 +175,19 @@ defmodule BeamFuzz.Engine do
 
     states = Enum.map(targets, &init_target_state(&1, cfg))
 
+    if cfg.value_profile?, do: CmpLog.enable_value_profile()
+
     {final_states, _rng} =
-      if continuous? and length(states) > 1 do
-        run_round_robin(states, rng, cfg)
-      else
-        Enum.map_reduce(states, rng, fn st, r ->
-          run_target_budget(st, r, cfg)
-        end)
+      try do
+        if continuous? and length(states) > 1 do
+          run_round_robin(states, rng, cfg)
+        else
+          Enum.map_reduce(states, rng, fn st, r ->
+            run_target_budget(st, r, cfg)
+          end)
+        end
+      after
+        if cfg.value_profile?, do: CmpLog.disable_value_profile()
       end
 
     summaries = Enum.map(final_states, &summarize/1)
@@ -234,6 +244,8 @@ defmodule BeamFuzz.Engine do
       cmplog_seen_ids: MapSet.new(),
       cmplog_execs: 0,
       cmplog_finds: 0,
+      vp_state: CmpLog.new_vp_state(),
+      vp_features: 0,
       auto_dict_count: length(auto_dict),
       op_stats: %{},
       op_weights_table: nil,
@@ -539,6 +551,7 @@ defmodule BeamFuzz.Engine do
 
   defp eval_input(state, input, seed?, parent_id, cfg) do
     Coverage.reset(state.mods)
+    if cfg.value_profile?, do: CmpLog.reset_value_profile()
 
     case Oracle.check(state.target, input, check_atoms: cfg.check_atoms?) do
       :ok ->
@@ -562,6 +575,17 @@ defmodule BeamFuzz.Engine do
             {nl, nf, lh, cb, ft, nil}
           end
 
+        {new_vp?, vp_state, vp_added, vp_hits} =
+          if cfg.value_profile? do
+            CmpLog.drain_value_profile(state.vp_state)
+          else
+            {false, state.vp_state, 0, []}
+          end
+
+        features = features + vp_added
+        vp_features = state.vp_features + vp_added
+        new_ft? = new_ft? or new_vp?
+
         if new_line? or new_ft? or seed? do
           scheduler =
             if parent_id != nil,
@@ -574,10 +598,12 @@ defmodule BeamFuzz.Engine do
               lines_hit: lines_hit,
               cov_buckets: cov_buckets,
               features: features,
+              vp_state: vp_state,
+              vp_features: vp_features,
               scheduler: scheduler
           }
 
-          hit_features = Coverage.hit_features(state.mods)
+          hit_features = Coverage.hit_features(state.mods) ++ vp_hits
 
           state =
             add_to_corpus(state, input, hit_features, feat_hash, new_line?, new_ft?, seed?, cfg)
@@ -828,6 +854,7 @@ defmodule BeamFuzz.Engine do
           {:halt, {st, best_fts, best_hash}}
         else
           Coverage.reset(st.mods)
+          if cfg.value_profile?, do: CmpLog.reset_value_profile()
 
           case Oracle.check(st.target, cand, check_atoms: cfg.check_atoms?) do
             :ok ->
@@ -839,6 +866,14 @@ defmodule BeamFuzz.Engine do
                   st.features
                 )
 
+              vp_hits =
+                if cfg.value_profile? do
+                  {_, _, _, hits} = CmpLog.drain_value_profile(CmpLog.new_vp_state())
+                  hits
+                else
+                  []
+                end
+
               st = %{
                 st
                 | execs: st.execs + 1,
@@ -847,7 +882,7 @@ defmodule BeamFuzz.Engine do
                   features: features
               }
 
-              cand_fts = Coverage.hit_features(st.mods)
+              cand_fts = Coverage.hit_features(st.mods) ++ vp_hits
 
               if MapSet.subset?(required_set, MapSet.new(cand_fts)) do
                 {true, {st, cand_fts, feat_hash}}
@@ -1174,6 +1209,7 @@ defmodule BeamFuzz.Engine do
       op_stats: state.op_stats,
       cmplog_execs: state.cmplog_execs,
       cmplog_finds: state.cmplog_finds,
+      vp_features: state.vp_features,
       saved_count: state.saved_count,
       synced_count: state.synced_count,
       crashes: Enum.reverse(state.crashes)

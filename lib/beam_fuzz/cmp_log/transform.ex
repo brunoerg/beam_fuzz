@@ -42,40 +42,55 @@ defmodule BeamFuzz.CmpLog.Transform do
   @doc "Transforms a list of Erlang abstract forms, instrumenting all function bodies."
   @spec transform_forms([tuple()]) :: [tuple()]
   def transform_forms(forms) when is_list(forms) do
-    {new_forms, _counter} = Enum.map_reduce(forms, 0, &transform_top_form/2)
+    mod =
+      Enum.find_value(forms, :unknown, fn
+        {:attribute, _, :module, m} -> m
+        _ -> nil
+      end)
+
+    {new_forms, _state} = Enum.map_reduce(forms, {0, mod}, &transform_top_form/2)
     new_forms
   end
 
-  defp transform_top_form({:function, anno, name, arity, clauses}, counter) do
-    {clauses2, counter2} = transform_clauses(clauses, counter)
+  defp transform_top_form({:function, anno, name, arity, clauses}, state) do
+    {clauses2, state2} = transform_clauses(clauses, state)
 
     if arity > 0 and name not in @skip_head_functions do
       pos_lits = extract_head_literals(clauses2, arity)
 
       if pos_lits == [] do
-        {{:function, anno, name, arity, clauses2}, counter2}
+        {{:function, anno, name, arity, clauses2}, state2}
       else
-        wrap_function_heads(anno, name, arity, clauses2, pos_lits, counter2)
+        wrap_function_heads(anno, name, arity, clauses2, pos_lits, state2)
       end
     else
-      {{:function, anno, name, arity, clauses2}, counter2}
+      {{:function, anno, name, arity, clauses2}, state2}
     end
   end
 
-  defp transform_top_form(other, counter), do: {other, counter}
+  defp transform_top_form(other, state), do: {other, state}
 
-  defp wrap_function_heads(anno, name, arity, clauses, pos_lits, counter) do
+  defp wrap_function_heads(anno, name, arity, clauses, pos_lits, state) do
     gen_anno = :erl_anno.set_generated(true, anno)
     line = :erl_anno.line(anno)
 
-    {arg_vars, counter} =
-      Enum.map_reduce(1..arity, counter, fn _, c -> fresh_var(gen_anno, c) end)
+    {arg_vars, state} =
+      Enum.map_reduce(1..arity, state, fn _, s -> fresh_var(gen_anno, s) end)
 
-    log_calls =
-      Enum.map(pos_lits, fn {arg_idx, lits} ->
+    {log_calls, state} =
+      Enum.map_reduce(pos_lits, state, fn {arg_idx, lits}, s ->
+        {site_id, s2} = next_site_id(s)
         arg_var = Enum.at(arg_vars, arg_idx)
         lits_form = :erl_parse.abstract(lits, line: line)
-        remote_call(gen_anno, BeamFuzz.CmpLog, :log_case, [arg_var, lits_form])
+
+        call =
+          remote_call(gen_anno, BeamFuzz.CmpLog, :log_case, [
+            {:integer, gen_anno, site_id},
+            arg_var,
+            lits_form
+          ])
+
+        {call, s2}
       end)
 
     {subject, case_clauses} =
@@ -106,7 +121,7 @@ defmodule BeamFuzz.CmpLog.Transform do
     wrapped_clause =
       {:clause, gen_anno, arg_vars, [], log_calls ++ [{:case, gen_anno, subject, case_clauses}]}
 
-    {{:function, anno, name, arity, [wrapped_clause]}, counter}
+    {{:function, anno, name, arity, [wrapped_clause]}, state}
   end
 
   defp extract_head_literals(clauses, arity) do
@@ -143,21 +158,27 @@ defmodule BeamFuzz.CmpLog.Transform do
   # --- Expressions -----------------------------------------------------------
 
   # Comparison operators in function bodies.
-  defp transform_expr({:op, anno, op, left, right}, counter) when op in @cmp_ops do
-    {left2, counter} = transform_expr(left, counter)
-    {right2, counter} = transform_expr(right, counter)
-    {v1, counter} = fresh_var(anno, counter)
-    {v2, counter} = fresh_var(anno, counter)
+  defp transform_expr({:op, anno, op, left, right}, state) when op in @cmp_ops do
+    {left2, state} = transform_expr(left, state)
+    {right2, state} = transform_expr(right, state)
+    {v1, state} = fresh_var(anno, state)
+    {v2, state} = fresh_var(anno, state)
+    {site_id, state} = next_site_id(state)
 
     block =
       {:block, anno,
        [
          {:match, anno, v1, left2},
          {:match, anno, v2, right2},
-         remote_call(anno, BeamFuzz.CmpLog, :cmp, [{:atom, anno, op}, v1, v2])
+         remote_call(anno, BeamFuzz.CmpLog, :cmp, [
+           {:integer, anno, site_id},
+           {:atom, anno, op},
+           v1,
+           v2
+         ])
        ]}
 
-    {block, counter}
+    {block, state}
   end
 
   defp transform_expr({:op, anno, op, left, right}, counter) do
@@ -229,13 +250,18 @@ defmodule BeamFuzz.CmpLog.Transform do
       {{:case, anno, expr2, clauses2}, counter}
     else
       {subj_var, counter} = fresh_var(anno, counter)
+      {site_id, counter} = next_site_id(counter)
       lits_form = :erl_parse.abstract(literals, line: :erl_anno.line(anno))
 
       block =
         {:block, anno,
          [
            {:match, anno, subj_var, expr2},
-           remote_call(anno, BeamFuzz.CmpLog, :log_case, [subj_var, lits_form]),
+           remote_call(anno, BeamFuzz.CmpLog, :log_case, [
+             {:integer, anno, site_id},
+             subj_var,
+             lits_form
+           ]),
            {:case, anno, subj_var, clauses2}
          ]}
 
@@ -476,9 +502,14 @@ defmodule BeamFuzz.CmpLog.Transform do
 
   # --- Helpers ---------------------------------------------------------------
 
-  defp fresh_var(anno, counter) do
+  defp fresh_var(anno, {counter, mod}) do
     name = String.to_atom("_@bf_cmp_#{counter}")
-    {{:var, anno, name}, counter + 1}
+    {{:var, anno, name}, {counter + 1, mod}}
+  end
+
+  defp next_site_id({counter, mod}) do
+    site_id = :erlang.phash2({mod, counter}, 65_536)
+    {site_id, {counter + 1, mod}}
   end
 
   defp remote_call(anno, mod, fun, args) do

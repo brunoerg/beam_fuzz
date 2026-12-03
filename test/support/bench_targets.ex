@@ -107,6 +107,20 @@ defmodule BeamFuzz.Test.BenchParser do
   end
 
   def decode_padded_magic(_), do: {:error, :too_short}
+
+  # Derived/transformed 32-bit comparison (XOR-masked) where raw input bytes do
+  # not equal the compared value, exercising value-profile bit-by-bit climbing.
+  def decode_xor_derived(<<val::big-32, _rest::binary>>) do
+    transformed = bxor(val, 0x5A5A_5A5A)
+
+    if transformed == 0x1337_C0DE do
+      raise "xor derived crash"
+    else
+      {:error, :bad_xor}
+    end
+  end
+
+  def decode_xor_derived(_), do: {:error, :too_short}
 end
 
 defmodule BeamFuzz.Test.LengthConstCrashTarget do
