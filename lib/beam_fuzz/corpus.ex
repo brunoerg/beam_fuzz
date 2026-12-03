@@ -22,6 +22,12 @@ defmodule BeamFuzz.Corpus do
     System.get_env("FUZZ_CRASHES_DIR") || "tmp/fuzz_crashes"
   end
 
+  @doc "Returns the default hangs directory (`$FUZZ_HANGS_DIR` or `tmp/fuzz_hangs`)."
+  @spec default_hangs_dir() :: Path.t()
+  def default_hangs_dir do
+    System.get_env("FUZZ_HANGS_DIR") || "tmp/fuzz_hangs"
+  end
+
   @doc "Returns the per-target subdirectory inside `base_dir`."
   @spec target_dir(Path.t(), module() | String.t()) :: Path.t()
   def target_dir(base_dir, target) when is_atom(target) do
@@ -111,6 +117,16 @@ defmodule BeamFuzz.Corpus do
     dir = target_dir(crashes_dir, target)
     File.mkdir_p!(dir)
     path = Path.join(dir, "crash-" <> hash_hex(bin) <> ".bin")
+    File.write!(path, bin)
+    path
+  end
+
+  @doc "Writes a hang/timeout reproducer to `<hangs_dir>/<target>/hang-<sha256_16>.bin`."
+  @spec save_hang(Path.t(), module() | String.t(), binary()) :: Path.t()
+  def save_hang(hangs_dir, target, bin) when is_binary(bin) do
+    dir = target_dir(hangs_dir, target)
+    File.mkdir_p!(dir)
+    path = Path.join(dir, "hang-" <> hash_hex(bin) <> ".bin")
     File.write!(path, bin)
     path
   end
