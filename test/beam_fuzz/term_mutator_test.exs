@@ -19,6 +19,12 @@ defmodule BeamFuzz.TermMutatorTest do
     end
 
     @impl true
+    def warmup do
+      _ = BenchParser.decode_etf_admin(<<"not_etf">>)
+      :ok
+    end
+
+    @impl true
     def run(input), do: BenchParser.decode_etf_admin(input)
   end
 
@@ -60,6 +66,10 @@ defmodule BeamFuzz.TermMutatorTest do
     }
 
     bin = :erlang.term_to_binary(term)
+
+    # Warm up lazily loaded modules (e.g. BeamFuzz.Mutator, String, Integer) before sampling atom_count.
+    Code.ensure_loaded!(BeamFuzz.Mutator)
+    Enum.each(1..30, &TermMutator.mutate(bin, &1, 4_096))
     atoms_before = :erlang.system_info(:atom_count)
 
     # Same seed yields identical output
