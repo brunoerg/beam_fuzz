@@ -111,12 +111,18 @@ defmodule BeamFuzz.Corpus do
     end)
   end
 
-  @doc "Writes a minimized crash reproducer to `<crashes_dir>/<target>/crash-<sha256_16>.bin`."
-  @spec save_crash(Path.t(), module() | String.t(), binary()) :: Path.t()
-  def save_crash(crashes_dir, target, bin) when is_binary(bin) do
+  @doc """
+  Writes a minimized crash reproducer to
+  `<crashes_dir>/<target>/crash-<sha256_16>.bin`, or to
+  `<crashes_dir>/<target>/crash-<sig>-<sha256_16>.bin` when a crash signature
+  (`BeamFuzz.CrashSig.hex/1`) is given so files group by bucket on disk.
+  """
+  @spec save_crash(Path.t(), module() | String.t(), binary(), String.t() | nil) :: Path.t()
+  def save_crash(crashes_dir, target, bin, sig_hex \\ nil) when is_binary(bin) do
     dir = target_dir(crashes_dir, target)
     File.mkdir_p!(dir)
-    path = Path.join(dir, "crash-" <> hash_hex(bin) <> ".bin")
+    prefix = if is_binary(sig_hex) and sig_hex != "", do: "crash-#{sig_hex}-", else: "crash-"
+    path = Path.join(dir, prefix <> hash_hex(bin) <> ".bin")
     File.write!(path, bin)
     path
   end
