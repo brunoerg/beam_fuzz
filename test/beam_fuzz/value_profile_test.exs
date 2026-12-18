@@ -61,11 +61,15 @@ defmodule BeamFuzz.ValueProfileTest do
   test "value_profile: true climbs XOR-transformed 32-bit comparison bit-by-bit", %{
     tmp_dir: tmp_dir
   } do
+    # Over seeds 1..100 the climb finds the crash for ~60% of seeds within 50k
+    # runs and ~95% within 150k (median ~30k runs). The run is deterministic for
+    # a given seed; the budget is sized so the pinned seed isn't a coin flip
+    # that any unrelated engine change can tip.
     assert {:crashes, [summary]} =
              Engine.run([XorDerivedTarget],
                value_profile: true,
                cmplog: false,
-               max_runs: 50_000,
+               max_runs: 150_000,
                time_ms: 0,
                seed: 42,
                corpus_dir: Path.join(tmp_dir, "c_xor"),

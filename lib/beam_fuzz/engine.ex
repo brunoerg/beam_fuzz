@@ -990,13 +990,19 @@ defmodule BeamFuzz.Engine do
           Coverage.reset(st.mods)
           if cfg.value_profile?, do: CmpLog.reset_value_profile()
           if cfg.edge_coverage?, do: EdgeCoverage.reset()
+          reds_before = elem(Process.info(self(), :reductions), 1)
 
-          case Oracle.check(st.target, cand,
-                 check_atoms: cfg.check_atoms?,
-                 timeout_ms: cfg.timeout_ms
-               ) do
+          oracle_res =
+            Oracle.check(st.target, cand,
+              check_atoms: cfg.check_atoms?,
+              timeout_ms: cfg.timeout_ms
+            )
+
+          reds_after = elem(Process.info(self(), :reductions), 1)
+
+          case oracle_res do
             :ok ->
-              {_, _, lines_hit, cov_buckets, features, feat_hash} =
+              {new_line?, new_ft?, lines_hit, cov_buckets, features, feat_hash} =
                 Coverage.update_features_with_hash(
                   st.mods,
                   st.lines_hit,
@@ -1030,10 +1036,37 @@ defmodule BeamFuzz.Engine do
 
               cand_fts = Coverage.hit_features(st.mods) ++ vp_hits ++ edge_hits
 
-              if MapSet.subset?(required_set, MapSet.new(cand_fts)) do
-                {true, {st, cand_fts, feat_hash}}
-              else
-                {false, {st, best_fts, best_hash}}
+              cond do
+                new_line? or new_ft? ->
+                  # The candidate reached coverage that no corpus entry holds:
+                  # it is a new find, not a smaller copy of this entry. Its
+                  # lines/features are now counted as seen, so unless it is
+                  # kept no later input would be admitted for them and no
+                  # saved input would reproduce them. Keep it as its own
+                  # entry, and don't let it replace the one being trimmed
+                  # (a later trim step could shrink the new coverage away).
+                  reds_used = reduction_cost_bucket(max(reds_after - reds_before, 1))
+
+                  st =
+                    add_to_corpus(
+                      st,
+                      cand,
+                      cand_fts,
+                      feat_hash,
+                      reds_used,
+                      new_line?,
+                      new_ft?,
+                      false,
+                      cfg
+                    )
+
+                  {false, {st, best_fts, best_hash}}
+
+                MapSet.subset?(required_set, MapSet.new(cand_fts)) ->
+                  {true, {st, cand_fts, feat_hash}}
+
+                true ->
+                  {false, {st, best_fts, best_hash}}
               end
 
             {:fail, reason} ->

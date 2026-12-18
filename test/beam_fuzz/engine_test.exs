@@ -1,8 +1,8 @@
 defmodule BeamFuzz.EngineTest do
   use ExUnit.Case, async: false
 
-  alias BeamFuzz.{Corpus, Engine}
-  alias BeamFuzz.Test.{CleanTarget, MagicCrashTarget}
+  alias BeamFuzz.{Corpus, Coverage, Engine, Oracle, Target}
+  alias BeamFuzz.Test.{CleanTarget, MagicCrashTarget, TrimLeakTarget}
 
   @tag :tmp_dir
   test "fuzzes clean target, discovers new coverage, and persists corpus immediately", %{
@@ -179,5 +179,52 @@ defmodule BeamFuzz.EngineTest do
     assert short_run.effective_max_bytes == 64
     assert long_run.effective_max_bytes > 64
     assert long_run.effective_max_bytes <= 1_024
+  end
+
+  # Trim candidates that reach new coverage used to update the global line and
+  # feature sets and then be discarded (they didn't keep the trimmed entry's
+  # unique features). Those lines were reported as covered, but no corpus
+  # input reproduced them and no later input was admitted for them.
+  # TrimLeakTarget lost coverage this way on every seed.
+  @tag :tmp_dir
+  test "every line and feature the engine reports is reproduced by seeds + saved corpus",
+       %{tmp_dir: tmp_dir} do
+    for seed <- 1..5 do
+      corpus_dir = Path.join(tmp_dir, "c_#{seed}")
+
+      {:ok, [summary]} =
+        Engine.run([TrimLeakTarget],
+          max_runs: 3_000,
+          time_ms: 0,
+          seed: seed,
+          trim_corpus: true,
+          corpus_dir: corpus_dir,
+          crashes_dir: Path.join(tmp_dir, "cr_#{seed}"),
+          save_corpus: true,
+          check_atoms: false,
+          status_interval_ms: 0,
+          io: false
+        )
+
+      {lines, features} = replay_coverage(TrimLeakTarget, corpus_dir)
+
+      assert {summary.lines_hit, summary.features} == {MapSet.size(lines), features},
+             "seed #{seed}: engine coverage is not reproduced by its saved corpus"
+    end
+  end
+
+  defp replay_coverage(target, corpus_dir) do
+    mods = Target.modules(target)
+    inputs = Target.seeds(target) ++ Corpus.load(corpus_dir, target)
+
+    {lines, _buckets, features} =
+      Enum.reduce(inputs, {MapSet.new(), %{}, 0}, fn input, {lines, buckets, ft} ->
+        Coverage.reset(mods)
+        assert :ok == Oracle.check(target, input, check_atoms: false)
+        {_, _, lines, buckets, ft} = Coverage.update_features(mods, lines, buckets, ft)
+        {lines, buckets, ft}
+      end)
+
+    {lines, features}
   end
 end
