@@ -17,6 +17,7 @@ defmodule BeamFuzz.Engine do
   alias BeamFuzz.{
     CmpLog,
     Corpus,
+    CrashSig,
     Coverage,
     Dictionary,
     EdgeCoverage,
@@ -222,9 +223,12 @@ defmodule BeamFuzz.Engine do
           "\nOK: #{total_execs} total executions across #{length(targets)} target(s), 0 failures."
         )
       else
+        total_hits = Enum.sum(Enum.map(summaries, & &1.crash_hits))
+
         IO.puts(
           :stderr,
-          "\nFAILED: #{total_crashes} crash(es) discovered (saved under #{cfg.crashes_dir})."
+          "\nFAILED: #{total_crashes} unique crash(es) discovered " <>
+            "(#{total_hits} total hit(s); saved under #{cfg.crashes_dir})."
         )
       end
     end
@@ -297,6 +301,7 @@ defmodule BeamFuzz.Engine do
       synced_count: 0,
       crashes: [],
       crash_sigs: MapSet.new(),
+      crash_hits: %{},
       active_ms: 0,
       slice_started_ms: nil,
       last_status_ms: now,
@@ -712,12 +717,14 @@ defmodule BeamFuzz.Engine do
   end
 
   defp record_crash(state, input, reason, cfg) do
-    sig = crash_signature(reason)
+    sig = CrashSig.of(reason)
+    crash_hits = Map.update(state.crash_hits, sig, 1, &(&1 + 1))
 
     if MapSet.member?(state.crash_sigs, sig) do
-      %{state | execs: state.execs + 1}
+      %{state | execs: state.execs + 1, crash_hits: crash_hits}
     else
       hang? = match?({:timeout, _}, reason)
+      sig_hex = CrashSig.hex(reason)
 
       minimized =
         if hang? and is_integer(cfg.timeout_ms) and cfg.timeout_ms > 250 do
@@ -725,6 +732,8 @@ defmodule BeamFuzz.Engine do
         else
           min_opts = if hang?, do: [max_steps: 16, zero_bytes: false], else: []
 
+          # Only accept shrink steps that reproduce the *same* signature, so
+          # minimizing bug A never slips into a different bug B.
           Minimizer.minimize(
             input,
             fn cand ->
@@ -732,7 +741,7 @@ defmodule BeamFuzz.Engine do
                      check_atoms: cfg.check_atoms?,
                      timeout_ms: cfg.timeout_ms
                    ) do
-                {:fail, _} -> true
+                {:fail, cand_reason} -> CrashSig.of(cand_reason) == sig
                 :ok -> false
               end
             end,
@@ -744,7 +753,7 @@ defmodule BeamFuzz.Engine do
         if hang? do
           Corpus.save_hang(cfg.hangs_dir, state.target_name, minimized)
         else
-          Corpus.save_crash(cfg.crashes_dir, state.target_name, minimized)
+          Corpus.save_crash(cfg.crashes_dir, state.target_name, minimized, sig_hex)
         end
 
       if cfg.io? do
@@ -754,7 +763,8 @@ defmodule BeamFuzz.Engine do
 
         IO.puts(
           :stderr,
-          "\n#{w_prefix}[#{label}] target=#{state.target_name} reason=#{inspect(reason, limit: 10)}\n" <>
+          "\n#{w_prefix}[#{label}] target=#{state.target_name} sig=#{sig_hex} " <>
+            "reason=#{inspect(reason, limit: 10)}\n" <>
             "        input=#{byte_size(input)}B -> minimized=#{byte_size(minimized)}B\n" <>
             "        saved=#{path}\n" <>
             "        hex=#{Base.encode16(preview, case: :lower)}"
@@ -766,6 +776,8 @@ defmodule BeamFuzz.Engine do
         target_name: state.target_name,
         path: path,
         reason: reason,
+        signature: sig_hex,
+        sig: sig,
         input: minimized,
         original_size: byte_size(input),
         minimized_size: byte_size(minimized),
@@ -776,7 +788,8 @@ defmodule BeamFuzz.Engine do
         state
         | execs: state.execs + 1,
           crashes: [crash | state.crashes],
-          crash_sigs: MapSet.put(state.crash_sigs, sig)
+          crash_sigs: MapSet.put(state.crash_sigs, sig),
+          crash_hits: crash_hits
       }
     end
   end
@@ -1348,18 +1361,6 @@ defmodule BeamFuzz.Engine do
     not cfg.keep_going? and state.crashes != []
   end
 
-  defp crash_signature({:crash, kind, reason, stack}) do
-    top = List.first(stack)
-    {:crash, kind, crash_reason_key(reason), top}
-  end
-
-  defp crash_signature({tag, _}) when is_atom(tag), do: tag
-  defp crash_signature({tag, _, _}) when is_atom(tag), do: tag
-  defp crash_signature(other), do: other
-
-  defp crash_reason_key(%{__struct__: struct}), do: struct
-  defp crash_reason_key(other), do: other
-
   defp print_status(state, final?, cfg) do
     ms = elapsed_ms(state)
     rate = round(state.execs * 1_000 / ms)
@@ -1411,7 +1412,13 @@ defmodule BeamFuzz.Engine do
       effective_max_bytes: state.effective_max_bytes,
       saved_count: state.saved_count,
       synced_count: state.synced_count,
-      crashes: Enum.reverse(state.crashes)
+      crash_hits: state.crash_hits |> Map.values() |> Enum.sum(),
+      crashes:
+        state.crashes
+        |> Enum.reverse()
+        |> Enum.map(fn c ->
+          c |> Map.put(:hits, Map.get(state.crash_hits, c.sig, 1)) |> Map.delete(:sig)
+        end)
     }
   end
 

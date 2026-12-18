@@ -33,11 +33,14 @@ defmodule BeamFuzz.Pool do
           corpus_size: s.corpus_size,
           saved_count: s.saved_count,
           synced_count: Map.get(s, :synced_count, 0),
+          crash_hits: Map.get(s, :crash_hits, length(s.crashes)),
           crashes:
             Enum.map(s.crashes, fn c ->
               %{
                 target_name: c.target_name,
                 path: c.path,
+                signature: Map.get(c, :signature),
+                hits: Map.get(c, :hits, 1),
                 reason: inspect(c.reason, limit: 20),
                 original_size: c.original_size,
                 minimized_size: c.minimized_size
@@ -269,8 +272,8 @@ defmodule BeamFuzz.Pool do
         else
           IO.puts(
             :stderr,
-            "\nFAILED (#{jobs} workers): #{length(aggregate.crashes)} crash(es) discovered " <>
-              "(saved under #{crashes_dir})."
+            "\nFAILED (#{jobs} workers): #{length(aggregate.crashes)} unique crash(es) discovered " <>
+              "(#{aggregate.crash_hits} total hit(s); saved under #{crashes_dir})."
           )
         end
       end
@@ -465,10 +468,8 @@ defmodule BeamFuzz.Pool do
         saved = Enum.sum(Enum.map(t_summaries, & &1.saved_count))
         synced = Enum.sum(Enum.map(t_summaries, & &1.synced_count))
 
-        crashes =
-          t_summaries
-          |> Enum.flat_map(& &1.crashes)
-          |> Enum.uniq_by(& &1.path)
+        crashes = merge_crashes_by_signature(Enum.flat_map(t_summaries, & &1.crashes))
+        crash_hits = Enum.sum(Enum.map(t_summaries, &Map.get(&1, :crash_hits, 0)))
 
         %{
           target: target,
@@ -482,16 +483,15 @@ defmodule BeamFuzz.Pool do
             if(total_lines > 0, do: Float.round(max_hit * 100.0 / total_lines, 1), else: 0.0),
           saved_count: saved,
           synced_count: synced,
+          crash_hits: crash_hits,
           crashes: crashes
         }
       end)
 
     total_execs = Enum.sum(Enum.map(by_target, & &1.execs))
 
-    crashes =
-      by_target
-      |> Enum.flat_map(& &1.crashes)
-      |> Enum.uniq_by(& &1.path)
+    crashes = Enum.flat_map(by_target, & &1.crashes)
+    crash_hits = Enum.sum(Enum.map(by_target, & &1.crash_hits))
 
     worker_errors =
       workers
@@ -509,7 +509,24 @@ defmodule BeamFuzz.Pool do
       combined_execs_per_sec: round(total_execs * 1_000 / wall_ms),
       targets: by_target,
       crashes: crashes,
+      crash_hits: crash_hits,
       worker_errors: worker_errors
     }
+  end
+
+  # Workers deduplicate independently, so the same bug found by several workers
+  # shows up once per worker. Merge by crash signature (falling back to the
+  # reproducer path for summaries without one), keeping the smallest
+  # reproducer and summing hit counts.
+  defp merge_crashes_by_signature(crashes) do
+    crashes
+    |> Enum.group_by(fn c ->
+      {c.target_name, Map.get(c, :signature) || {:path, c.path}}
+    end)
+    |> Enum.map(fn {_key, group} ->
+      best = Enum.min_by(group, &{&1.minimized_size, &1.path})
+      Map.put(best, :hits, group |> Enum.map(&Map.get(&1, :hits, 1)) |> Enum.sum())
+    end)
+    |> Enum.sort_by(&{&1.target_name, &1.path})
   end
 end

@@ -3,7 +3,7 @@ defmodule BeamFuzz.Repro do
   Crash reproducer replay, stacktrace formatting, and optional re-minimization.
   """
 
-  alias BeamFuzz.{Corpus, Minimizer, Oracle, Target}
+  alias BeamFuzz.{Corpus, CrashSig, Minimizer, Oracle, Target}
 
   @doc """
   Replays one or more binary files (or directories containing `*.bin` files)
@@ -59,9 +59,14 @@ defmodule BeamFuzz.Repro do
           {:fail, reason} ->
             {final_bin, min_size} =
               if minimize? do
+                sig = CrashSig.of(reason)
+
                 shrunk =
                   Minimizer.minimize(bin, fn cand ->
-                    Oracle.check(target, cand, check_atoms: check_atoms?) != :ok
+                    case Oracle.check(target, cand, check_atoms: check_atoms?) do
+                      {:fail, cand_reason} -> CrashSig.of(cand_reason) == sig
+                      :ok -> false
+                    end
                   end)
 
                 if byte_size(shrunk) < byte_size(bin) do
